@@ -11027,6 +11027,210 @@ class TestThirdPartyApiQuotaOutageScenario(unittest.TestCase):
         self.assertIn("85/100", out)
 
 
+class TestSessionStoreOutageScenario(unittest.TestCase):
+    """session-store-outage: the session store's primary dies and
+    the replica that takes over is hours behind on replication, so
+    every session created since the lag point is gone and all users
+    are logged out at once, and the stampede of everyone re-logging
+    in keeps logins failing.
+
+    The primary acks on time in 4m against the standard policy's
+    5m window, mitigates in 28m and scores 94, burning 64.8% of
+    the monthly error budget. Confirming a test login succeeds
+    and the session survives a refresh in every region costs
+    15m — 3m in us-east, 4m in us-west and 8m in eu-west, where
+    sessions must re-validate against the EU directory and take
+    longest to confirm — so mitigation lands at 43m and the score
+    drops to 86, 3 points below the 89 the 3m-default costs
+    scored, and the burn reaches 99.5%, just under the budget.
+    """
+
+    def test_session_store_outage_scenario(self):
+        scenario = get("session-store-outage")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "auth-sessions")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 3, "us-west": 4, "eu-west": 8})
+        self.assertEqual(scenario.verify_delay_min_total(), 15)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_94_with_on_time_ack(self):
+        result = simulate(get("session-store-outage"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 4m after
+        # being paged, inside the 5m window — the login failures
+        # still look like the login service having a bad day.
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 28)
+        self.assertEqual(score.time_to_resolve_min, 40)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (4m to ack inside the 5m grace) - 6 (28m to
+        # mitigate past the 15m grace, halved) = 94.
+        self.assertEqual(score.points, 94)
+        # Downtime 28m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 28)
+        self.assertEqual(score.error_budget_burn_pct, 64.8)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain], [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("session-store-outage").impact_stages[:1]))
+
+    def test_verified_per_region_scores_86(self):
+        result = simulate(get("session-store-outage"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 15)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 3, "us-west": 4, "eu-west": 8})
+        # The primary acks at 4m, so the checks land at 7m,
+        # 11m and 19m: the 8m eu-west check is what pushes
+        # mitigation to 43m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (11, "us-west"), (19, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (3m)",
+             "fix confirmed in us-west (4m)",
+             "fix confirmed in eu-west (8m)"])
+        self.assertEqual(score.time_to_mitigate_min, 43)
+        self.assertEqual(score.time_to_resolve_min, 55)
+        # 100 - 0 - 14 (43m to mitigate past the 15m grace,
+        # halved) = 86 — three points below the 89 the 3m-default
+        # costs scored.
+        self.assertEqual(score.points, 86)
+        self.assertEqual(score.downtime_min, 43)
+        self.assertEqual(score.error_budget_burn_pct, 99.5)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 3m, us-west 4m, eu-west 8m, +15m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 3, "us-west": 4, "eu-west": 8})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(get("session-store-outage"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 7m, 10m and
+        # 13m for a 9m total, mitigation at 37m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"), (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 37)
+        self.assertEqual(result.score.time_to_resolve_min, 49)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 85.6)
+
+    def test_what_if_turning_verification_on_costs_eight_points(self):
+        base = simulate(get("session-store-outage"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 86)
+        self.assertEqual(outcome.points_delta, -8)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("session-store-outage"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 24\nresolve 12\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("session-store-outage"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 86)
+        plain_drill = run_drill(
+            get("session-store-outage"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 24\nresolve 12\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("session-store-outage"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 94)
+
+    def test_template_round_trips_session_store_outage(self):
+        data = scenario_to_dict(get("session-store-outage"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 3, "us-west": 4, "eu-west": 8})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"session-store-outage": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["session-store-outage"],
+                         get("session-store-outage"))
+
+    def test_shift_runs_session_store_outage_like_a_run(self):
+        # session-store-outage burns 64.8% of the budget
+        # and disk-full another 53.2%, so a shift that schedules
+        # it first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("session-store-outage"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [94, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 118.1)
+        # Skipped incidents count as 0 in the shift mean:
+        # (94 + 96 + 0) / 3 = 63.3.
+        self.assertEqual(shift.shift_points, 63.3)
+        verified = simulate_shift(
+            [get("session-store-outage")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [86])
+        self.assertEqual(verified.total_burn_pct, 99.5)
+
+    def test_cli_runs_session_store_outage(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "session-store-outage"]), 0)
+        self.assertIn("94/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "session-store-outage",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     15m "
+            "(us-east 3m, us-west 4m, eu-west 8m)", out)
+        self.assertIn("86/100", out)
+
+
 class TestKeyRotationScenario(unittest.TestCase):
     """key-rotation: a KMS key rotation breaks saved-card decryption.
 
@@ -11791,7 +11995,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.81.0", text)
+        self.assertIn("Generated by incident-lab 0.82.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -11994,7 +12198,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.81.0")
+                         "incident-lab 0.82.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -12655,7 +12859,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.81.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.82.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

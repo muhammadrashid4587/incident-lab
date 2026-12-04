@@ -2412,6 +2412,82 @@ SCENARIOS = {
             "customers abandon their carts",
         ),
     ),
+    "session-store-outage": Scenario(
+        name="session-store-outage",
+        service="auth-sessions",
+        title="Session store down, all users logged out",
+        severity="critical",
+        description=(
+            "The shared session store backing every login loses "
+            "its primary node, and the replica that takes over "
+            "is hours behind on replication, so every session "
+            "created since the lag point is gone: all users are "
+            "logged out at once, and the stampede of everyone "
+            "re-logging in hammers the recovering store and "
+            "keeps logins failing. There is no clean alert, "
+            "because the store's health check only probes the "
+            "replica, which still answers, so the team has to "
+            "fail over to the replica, shed the login storm "
+            "with a queue and force a clean re-login, because "
+            "failing over without shedding the stampede just "
+            "lets the login flood knock the store down again "
+            "and waiting for the sessions to come back leaves "
+            "every user locked out — the sessions are gone, "
+            "not delayed. The primary acks in 4m against the "
+            "standard policy's 5m window, then fails over "
+            "while the impact grows from logins failing to "
+            "users locked out to sessions expiring. The fix "
+            "is only real once a test login succeeds and the "
+            "session survives a refresh in every region: the "
+            "check takes 3m in us-east, 4m in us-west and 8m "
+            "in eu-west, where sessions must re-validate "
+            "against the EU directory and take longest to "
+            "confirm."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a test login has to succeed and the session has to
+        # survive a refresh region by region at the price each
+        # region's directory charges — 3m in us-east, 4m in
+        # us-west and 8m in eu-west, where sessions must
+        # re-validate against the EU directory and take longest
+        # to confirm. The total is 15m, 6m more than the 3m
+        # default, so the verified run scores 86/100 where the
+        # default-cost run scored 89.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 4, "eu-west": 8,
+        },
+        hints=(
+            "Check the session store's replication lag before "
+            "blaming the login service: a replica hours behind "
+            "means the sessions are gone, not delayed — confirm "
+            "how far behind it is before debugging the client.",
+            "Fail over to the replica and shed the login storm "
+            "first: a queue in front of login lets the store "
+            "recover while users re-log in gradually, and "
+            "failing over without shedding the stampede just "
+            "knocks the store down again.",
+            "Confirm a test login succeeds and the session "
+            "survives a refresh in every region before "
+            "declaring the incident mitigated; the eu-west "
+            "sessions must re-validate against the EU "
+            "directory and take longest to confirm, and a "
+            "region still failing logins keeps its users "
+            "locked out.",
+        ),
+        impact_stages=(
+            "Logins failing: the session store answers errors "
+            "and nobody can sign in",
+            "Users locked out: every active session is gone and "
+            "the login queue backs up",
+            "Sessions expiring: forced re-logins time out and "
+            "users give up and leave",
+        ),
+    ),
 }
 
 
