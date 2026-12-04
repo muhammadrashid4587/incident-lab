@@ -2557,6 +2557,77 @@ SCENARIOS = {
             "faster than it refills and orders give up",
         ),
     ),
+    "cloud-region-outage": Scenario(
+        name="cloud-region-outage",
+        service="checkout-platform",
+        title="Cloud region goes dark",
+        severity="critical",
+        description=(
+            "The cloud provider's us-east region goes dark: a "
+            "power and control-plane event takes every service "
+            "hosted there down at once — the checkout API, the "
+            "orders database primary and the queue — so traffic "
+            "in that region has nowhere to go and orders stop. "
+            "There is no clean alert, because the paging path "
+            "rides the same region that just died, so the "
+            "primary's page never arrives and the chain moves on "
+            "after the timeout; the secondary has to fail traffic "
+            "over to the surviving region, promote the standby "
+            "database and re-point DNS, because a failover that "
+            "still points at a database that is not taking writes "
+            "leaves checkout reading stale data and waiting for "
+            "the region to come back leaves checkout down for "
+            "the whole provider outage. The fix is only real once "
+            "a test checkout completes through the failover in "
+            "every surviving region: the check takes 4m in "
+            "us-west, 7m in eu-west and 10m in ap-southeast, "
+            "where the standby database takes longest to catch "
+            "up on replication before it can take a write."
+        ),
+        ack_delay_min=(None, 4),
+        mitigate_delay_min=30,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-west", "eu-west", "ap-southeast"),
+        # Verifying the fix is not the same price everywhere:
+        # a test checkout has to complete through the failover
+        # region by region at the price each surviving region
+        # charges — 4m in us-west, 7m in eu-west and 10m in
+        # ap-southeast, where the standby database takes longest
+        # to catch up on replication before it can take a write.
+        # The total is 21m, 12m more than the 3m default, so the
+        # verified run scores 59/100 where the default-cost
+        # run scored 65.
+        verify_delay_min_by_region={
+            "us-west": 4, "eu-west": 7, "ap-southeast": 10,
+        },
+        hints=(
+            "Check the provider's status page before blaming "
+            "your own deploy: a whole region going dark at once "
+            "means the cloud, not your code — confirm the region "
+            "is down before rolling anything back.",
+            "Fail traffic over and promote the standby database "
+            "together: a failover that still points at a "
+            "database that is not taking writes leaves checkout "
+            "reading stale data, and promoting the standby "
+            "without moving traffic leaves the writes with "
+            "nowhere to go.",
+            "Confirm a test checkout completes through the "
+            "failover in every surviving region before declaring "
+            "the incident mitigated; the ap-southeast standby "
+            "takes longest to catch up on replication and a "
+            "region still failing keeps its orders down.",
+        ),
+        impact_stages=(
+            "Checkout down in us-east: traffic in the region "
+            "answers 5xx and orders stop",
+            "Failover queueing: orders pile up while traffic is "
+            "re-routed to the surviving region",
+            "Checkout failing everywhere: the surviving region "
+            "saturates under the redirected load and orders "
+            "give up",
+        ),
+    ),
 }
 
 
