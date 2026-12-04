@@ -2764,6 +2764,83 @@ SCENARIOS = {
             "of events",
         ),
     ),
+    "etl-replay-double-count": Scenario(
+        name="etl-replay-double-count",
+        service="data-platform",
+        title="ETL replays a day of events and double-counts revenue",
+        severity="high",
+        description=(
+            "A broker rebalance resets the warehouse load job's "
+            "consumer-group offset twelve hours back, so the job "
+            "replays a day of order events it already loaded — "
+            "and the load has no dedup key, so every replayed "
+            "event lands a second time and order counts and "
+            "revenue double while the job itself stays green, "
+            "exits 0 and reports success, because its "
+            "rows-loaded metric counts every row it wrote, "
+            "duplicates included. There is no clean alert, "
+            "because the job's health check watches the exit "
+            "code and the row counts it does report, so nobody "
+            "knows the warehouse doubled until finance notices "
+            "revenue doubled overnight; the team has to stop the "
+            "load, delete the duplicated rows and re-run from "
+            "the correct offset with dedup on the event id, "
+            "because re-running the job from the reset offset "
+            "just replays the same events again and waiting for "
+            "the next night's run leaves a day of doubled "
+            "revenue in every report. The fix is only real once "
+            "a reconciliation query shows exactly-once counts "
+            "in every region: the check takes 4m in us-east, 7m "
+            "in us-west and 10m in eu-west, where the warehouse "
+            "replica takes longest to refresh before a row count "
+            "confirms the dedup."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=35,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # reconciliation query has to show exactly-once counts
+        # region by region at the price each region's warehouse
+        # charges — 4m in us-east, 7m in us-west and 10m in
+        # eu-west, where the warehouse replica takes longest to
+        # refresh before a row count confirms the dedup. The
+        # total is 21m, 12m more than the 3m default, so the
+        # verified run scores 78/100 where the default-cost
+        # run scored 84.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 10,
+        },
+        hints=(
+            "Check the row counts against the source, not the "
+            "exit code: a job that exits 0 while the warehouse "
+            "grows twice as fast as the source produced is the "
+            "silent failure — compare what landed against what "
+            "the source sent.",
+            "Look at the consumer offset, not the load: a "
+            "rebalance reset the consumer group to an old "
+            "offset, so twelve hours of already-loaded events "
+            "replayed into a job with no dedup key.",
+            "Stop the load, delete the duplicated rows and "
+            "re-run from the correct offset with dedup on the "
+            "event id, then confirm a reconciliation query "
+            "shows exactly-once counts in every region before "
+            "declaring the incident mitigated; the eu-west "
+            "warehouse replica takes longest to refresh.",
+        ),
+        impact_stages=(
+            "Events double-counted: the replayed events land a "
+            "second time and order counts start doubling in the "
+            "warehouse",
+            "Revenue doubled: finance sees a day of revenue "
+            "counted twice while the dashboards report inflated "
+            "numbers",
+            "Reports unreliable: downstream teams act on doubled "
+            "figures and every report from the window has to be "
+            "restated",
+        ),
+    ),
 }
 
 
