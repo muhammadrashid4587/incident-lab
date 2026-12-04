@@ -2992,6 +2992,83 @@ SCENARIOS = {
             "behind the purge",
         ),
     ),
+    "bgp-route-leak": Scenario(
+        name="bgp-route-leak",
+        service="edge-routing",
+        title="Bad BGP announcement pulls checkout traffic away",
+        severity="critical",
+        description=(
+            "A peering change announces a more-specific prefix "
+            "for the checkout prefix from a small point of "
+            "presence that has no checkout capacity, so internet "
+            "traffic for checkout is pulled toward that PoP and "
+            "dropped: checkouts fail for customers while the "
+            "checkout service itself is healthy, because the "
+            "health check probes from inside the datacenter and "
+            "never traverses the public internet, and the "
+            "dashboards it reports only count what reaches the "
+            "service, not the traffic that never arrives. There "
+            "is no clean alert, because the failed checkouts "
+            "look like a payment-provider problem at first, so "
+            "nobody knows the route is wrong until customer "
+            "reports pile up and a traceroute from outside the "
+            "network shows the traffic landing in the wrong "
+            "region; the team has to withdraw the bad "
+            "announcement, re-announce the correct prefix and "
+            "wait for the withdrawal to propagate, because "
+            "re-announcing without withdrawing leaves both "
+            "prefixes live and the more-specific one keeps "
+            "winning, and waiting for the next peering session "
+            "leaves another hour of checkout traffic dropped. "
+            "The fix is only real once traffic is confirmed "
+            "landing on the right PoP in every region: the check "
+            "takes 4m in us-east, 7m in us-west and 11m in "
+            "eu-west, where the withdrawn prefix takes longest "
+            "to age out of the transit providers before a probe "
+            "confirms the route is back."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=40,
+        resolve_delay_min=20,
+        slo_percent=99.95,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # probe has to confirm traffic lands on the right PoP
+        # region by region at the price each region's BGP
+        # propagation charges — 4m in us-east, 7m in us-west
+        # and 11m in eu-west, where the withdrawn prefix takes
+        # longest to age out of the transit providers before a
+        # probe confirms the route is back. The total is 22m,
+        # 13m more than the 3m default, so the verified run
+        # scores 75/100 where the default-cost run scored 82.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            "Check where the traffic goes, not whether checkout "
+            "is up: a healthy service with failing checkouts is "
+            "a routing problem — traceroute from outside the "
+            "network and compare it against the expected PoP.",
+            "Look at the BGP announcements, not the app: a "
+            "more-specific prefix from a small PoP pulls "
+            "checkout traffic to a region with no capacity.",
+            "Withdraw the bad announcement, re-announce the "
+            "correct prefix and re-verify a probe lands on the "
+            "right PoP in every region before declaring the "
+            "incident mitigated; the eu-west transit providers "
+            "take longest to age the bad prefix out.",
+        ),
+        impact_stages=(
+            "Checkouts failing: the bad prefix pulls checkout "
+            "traffic to a PoP with no capacity and orders stop "
+            "completing",
+            "Traffic misrouted: customer reports pile up while "
+            "the failed checkouts look like a payment problem",
+            "Revenue draining: every minute of bad routing drops "
+            "another minute of checkout traffic that never "
+            "reaches the service",
+        ),
+    ),
 }
 
 
