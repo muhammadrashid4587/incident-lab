@@ -2692,6 +2692,78 @@ SCENARIOS = {
             "the gap",
         ),
     ),
+    "etl-schema-drift-silent-drop": Scenario(
+        name="etl-schema-drift-silent-drop",
+        service="data-platform",
+        title="ETL silently drops events after a source schema change",
+        severity="high",
+        description=(
+            "A source service renames a field — ``user_id`` becomes "
+            "``account_id`` — and the nightly ETL job's transform "
+            "keeps its strict schema filter, so every event "
+            "carrying the renamed field fails the filter and is "
+            "dropped: the warehouse stops receiving new rows for "
+            "that stream while the job itself stays green, exits 0 "
+            "and reports success, because its rows-processed "
+            "metric only counts rows that passed the filter. "
+            "There is no clean alert, because the job's health "
+            "check watches the exit code and the row counts it "
+            "does report, so nobody knows the stream went stale "
+            "until the morning dashboards show yesterday's "
+            "numbers; the team has to relax the filter to accept "
+            "the renamed field and backfill the dropped window, "
+            "because re-running the job against the same filter "
+            "just drops the same events again and waiting for the "
+            "next night's run leaves another day of events "
+            "missing from the warehouse. The fix is only real "
+            "once a fresh row is confirmed landed in every "
+            "region: the check takes 5m in us-east, 8m in "
+            "us-west and 11m in eu-west, where the warehouse "
+            "replica takes longest to refresh before a row count "
+            "confirms the landing."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=30,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # fresh row has to be confirmed landed region by region
+        # at the price each region's warehouse charges — 5m in
+        # us-east, 8m in us-west and 11m in eu-west, where the
+        # warehouse replica takes longest to refresh before a
+        # row count confirms the landing. The total is 24m, 15m
+        # more than the 3m default, so the verified run scores
+        # 79/100 where the default-cost run scored 86.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 11,
+        },
+        hints=(
+            "Check the row counts, not the exit code: a job that "
+            "exits 0 while its destination stops growing is the "
+            "silent failure — compare what landed against what "
+            "the source produced.",
+            "Look at what the transform's schema filter rejects: "
+            "the source renamed a field, so every event carrying "
+            "the new name fails the strict filter and is dropped.",
+            "Relax the filter to accept the renamed field, then "
+            "backfill the dropped window and confirm a fresh row "
+            "has landed in every region before declaring the "
+            "incident mitigated; the eu-west warehouse replica "
+            "takes longest to refresh.",
+        ),
+        impact_stages=(
+            "Events dropping: the ETL job's filter rejects every "
+            "event carrying the renamed field and the warehouse "
+            "stops receiving new rows",
+            "Dashboards stale: the morning reports still show "
+            "yesterday's numbers while the source keeps "
+            "producing events that never land",
+            "Warehouse diverging: downstream teams act on stale "
+            "data and the dropped window grows past a full day "
+            "of events",
+        ),
+    ),
 }
 
 
