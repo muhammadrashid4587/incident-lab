@@ -2628,6 +2628,70 @@ SCENARIOS = {
             "give up",
         ),
     ),
+    "billing-cron-silent-failure": Scenario(
+        name="billing-cron-silent-failure",
+        service="billing-platform",
+        title="Nightly billing cron issues zero invoices",
+        severity="high",
+        description=(
+            "The nightly billing cron runs, exits 0, and issues "
+            "zero invoices: a config change pointed it at a read "
+            "replica that holds no due invoices, so the run finds "
+            "nothing to bill and reports success. There is no "
+            "clean alert, because the scheduler only checks the "
+            "exit code and a job that exits 0 looks healthy, so "
+            "nobody knows billing stopped until finance notices "
+            "no invoices went out the next morning; the team has "
+            "to re-point the cron at the primary billing database "
+            "and re-run it for the missed window, because "
+            "re-running it against the replica just issues zero "
+            "invoices again and waiting for the next night's run "
+            "leaves a day of subscriptions uncharged. The fix is "
+            "only real once an invoice is confirmed issued in "
+            "every region: the check takes 3m in us-east, 6m in "
+            "us-west and 9m in eu-west, where the ledger takes "
+            "longest to reconcile before it confirms a charge."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=25,
+        resolve_delay_min=10,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: an
+        # invoice has to be confirmed issued region by region at
+        # the price each region's ledger charges — 3m in us-east,
+        # 6m in us-west and 9m in eu-west, where the ledger takes
+        # longest to reconcile before it confirms a charge. The
+        # total is 18m, 9m more than the 3m default, so the
+        # verified run scores 85/100 where the default-cost
+        # run scored 89.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 6, "eu-west": 9,
+        },
+        hints=(
+            "Check the cron's output, not its exit code: a job "
+            "that exits 0 with zero invoices issued is the "
+            "silent failure — look at what it produced, not "
+            "whether it ran.",
+            "Re-point the cron at the primary billing database: "
+            "the read replica it was pointed at holds no due "
+            "invoices, so the run finds nothing to bill.",
+            "Re-run the billing job for the missed window and "
+            "confirm an invoice is issued in every region "
+            "before declaring the incident mitigated; the "
+            "eu-west ledger takes longest to reconcile.",
+        ),
+        impact_stages=(
+            "Invoices missing: the nightly billing run issued "
+            "zero invoices and no charges went out",
+            "Charges queueing: a day of subscriptions sits "
+            "uncharged while finance chases the missing "
+            "invoices",
+            "Billing stalled: the next cycle starts with a day "
+            "of uncharged subscriptions and customers disputing "
+            "the gap",
+        ),
+    ),
 }
 
 
