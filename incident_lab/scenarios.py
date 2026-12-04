@@ -2194,6 +2194,75 @@ SCENARIOS = {
             "loop through restarts",
         ),
     ),
+    "cold-cache-stampede": Scenario(
+        name="cold-cache-stampede",
+        service="catalog-api",
+        title="Cold cache stampede saturates catalog-api origin",
+        severity="critical",
+        description=(
+            "A cache fleet restart after a deploy leaves every "
+            "cache node cold at once: every request misses and "
+            "hits the origin database at the same time, so the "
+            "thundering herd saturates the origin, requests "
+            "time out before they can repopulate the cache, and "
+            "the cache never warms while the origin stays "
+            "saturated. There is no clean alert, because the "
+            "hit-rate dip looks like a normal post-deploy dip "
+            "at first, so the team has to shed load, enable "
+            "request coalescing and warm the cache gradually, "
+            "because restarting the cache again just recreates "
+            "the cold fleet and the stampede repeats. The "
+            "primary acks in 3m against the standard policy's 5m "
+            "window, then sheds load while the impact grows "
+            "from catalog requests timing out to the origin "
+            "saturating to catalog failing. The fix is only "
+            "real once the hit rate has recovered in every "
+            "region: the warm-up takes 3m in us-east, 6m in "
+            "us-west and 9m in eu-west, where the largest "
+            "catalog takes longest to warm."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=30,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # the hit rate has to recover region by region at the
+        # price each region's catalog charges — 3m in us-east,
+        # 6m in us-west and 9m in eu-west, where the largest
+        # catalog takes longest to warm. The total is 18m, 9m
+        # more than the 3m default, so the verified run scores
+        # 82/100 where the default-cost run scored 87.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 6, "eu-west": 9,
+        },
+        hints=(
+            "Check the cache hit rate against origin load "
+            "before restarting anything: a hit rate near zero "
+            "with the origin saturated is a stampede, but a "
+            "healthy hit rate with a slow origin is a database "
+            "problem — confirm which side is drowning before "
+            "deciding what to change.",
+            "Shed load, enable request coalescing and warm the "
+            "cache gradually: a restart alone recreates the "
+            "cold fleet, and warming without coalescing just "
+            "lets the herd hit the origin again before any "
+            "entry is stored.",
+            "Confirm the hit rate has recovered in every region "
+            "before declaring the incident mitigated; the "
+            "eu-west catalog is largest and takes longest to "
+            "warm, and a region still cold keeps its origin "
+            "saturated.",
+        ),
+        impact_stages=(
+            "Catalog requests timing out: every cache miss "
+            "hits the origin at the same time",
+            "Origin saturating: requests time out before they "
+            "can repopulate the cache",
+            "Catalog failing: the origin stays saturated and "
+            "the cache never warms",
+        ),
+    ),
 }
 
 
