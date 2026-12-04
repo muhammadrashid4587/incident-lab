@@ -2263,6 +2263,80 @@ SCENARIOS = {
             "the cache never warms",
         ),
     ),
+    "runaway-autoscaler": Scenario(
+        name="runaway-autoscaler",
+        service="checkout-api",
+        title="Runaway autoscaler scales the checkout fleet out of control",
+        severity="critical",
+        description=(
+            "A bad deploy puts a hot loop in the checkout request "
+            "path, so every pod burns CPU from the moment it "
+            "starts — and the autoscaler scales on CPU, so each "
+            "new replica spikes CPU and triggers more scaling: a "
+            "feedback loop that grows the fleet from 12 pods to "
+            "over 400, exhausts the nodes, leaves new pods "
+            "pending with nowhere to land, and checkout requests "
+            "time out while the cluster is full of replicas "
+            "doing nothing useful. There is no clean alert, "
+            "because the replica count climbing looks like the "
+            "autoscaler doing its job against real demand, so "
+            "the team has to freeze the autoscaler, pin the "
+            "replica count and roll the hot-loop deploy back, "
+            "because scaling the excess replicas down without "
+            "suspending the autoscaler just lets it scale them "
+            "straight back up. The primary acks in 3m against "
+            "the standard policy's 5m window, then freezes the "
+            "autoscaler while the impact grows from checkout "
+            "slowing to the nodes saturating to checkout "
+            "failing. The fix is only real once the replica "
+            "count has stabilised in every region: the "
+            "settling takes 4m in us-east, 7m in us-west and "
+            "10m in eu-west, where the largest fleet takes "
+            "longest to settle."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=28,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # the replica count has to stabilise region by region
+        # at the price each region's fleet charges — 4m in
+        # us-east, 7m in us-west and 10m in eu-west, where the
+        # largest fleet takes longest to settle. The total is
+        # 21m, 12m more than the 3m default, so the verified
+        # run scores 82/100 where the default-cost run scored
+        # 88.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 10,
+        },
+        hints=(
+            "Check the replica count against CPU and traffic "
+            "before trusting the scale-up: replicas climbing "
+            "while per-pod CPU stays high and traffic is flat "
+            "is a feedback loop, not demand — confirm whether "
+            "traffic actually rose before letting it scale "
+            "further.",
+            "Freeze the autoscaler and pin the replica count "
+            "first: scaling the excess replicas down without "
+            "suspending it just lets it scale them straight "
+            "back up, and rolling back while it is still "
+            "scaling fights the loop instead of stopping it.",
+            "Confirm the replica count has stabilised in every "
+            "region before declaring the incident mitigated; "
+            "the eu-west fleet is largest and takes longest to "
+            "settle, and a region still scaling keeps its "
+            "nodes saturated.",
+        ),
+        impact_stages=(
+            "Checkout slowing: the autoscaler adds replicas "
+            "faster than traffic grows",
+            "Nodes saturating: the fleet outgrows the cluster "
+            "and new pods sit pending",
+            "Checkout failing: no node capacity is left and "
+            "requests time out",
+        ),
+    ),
 }
 
 
