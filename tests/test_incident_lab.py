@@ -13116,6 +13116,226 @@ class TestDnsStaleRecordMigrationScenario(unittest.TestCase):
         self.assertIn("75/100", out)
 
 
+class TestWebhookRetryDedupFailureScenario(unittest.TestCase):
+    """webhook-retry-dedup-failure: a deploy to our own outbound
+    webhook dispatcher changes the retry path so a failed delivery
+    is retried without its idempotency key, so when a big
+    subscriber's endpoint starts timing out every timed-out event
+    is redelivered as a brand-new event and the subscriber
+    processes each order-confirmed event two or three times.
+
+    Distinct from webhook-outage (the provider is down, so nothing
+    delivers at all), from retry-storm (the retries flood and
+    rate-limit the provider, so again nothing delivers) and from
+    etl-replay-double-count (the duplicates are doubled rows in
+    the warehouse, not live deliveries landing on subscribers):
+    here the provider is up, the queue drains fine and deliveries
+    succeed — too many times.
+
+    The primary acks on time in 4m, mitigates in 30m and scores
+    91, burning 78.7% of the monthly error budget. Confirming a
+    test event is delivered exactly once in every region costs
+    24m — 4m in us-east, 8m in us-west and 12m in eu-west, where
+    the subscriber's EU endpoint takes longest to confirm an
+    exactly-once delivery before it trusts the feed again — so
+    mitigation lands at 58m and the score drops to 79, 7 points
+    below the 86 the 3m-default costs scored, and the burn reaches
+    134.3%.
+    """
+
+    def test_webhook_retry_dedup_failure_scenario(self):
+        scenario = get("webhook-retry-dedup-failure")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "webhooks-dispatch")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 24)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_91(self):
+        result = simulate(get("webhook-retry-dedup-failure"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 4m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 34)
+        self.assertEqual(score.time_to_resolve_min, 49)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (4m to ack inside the 5m
+        # grace) - 9 (34m to mitigate past the 15m grace,
+        # halved) = 91.
+        self.assertEqual(score.points, 91)
+        # Downtime 34m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 34)
+        self.assertEqual(score.error_budget_burn_pct, 78.7)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("webhook-retry-dedup-failure").impact_stages[:1]))
+
+    def test_verified_per_region_scores_79(self):
+        result = simulate(get("webhook-retry-dedup-failure"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 24)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 12})
+        # The primary acks at 4m, so the checks land at 8m,
+        # 16m and 28m: the 12m eu-west check is what pushes
+        # mitigation to 58m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(8, "us-east"), (16, "us-west"),
+             (28, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (8m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 58)
+        self.assertEqual(score.time_to_resolve_min, 73)
+        # 100 - 0 - 0 - 21 (58m to mitigate past the 15m grace,
+        # halved) = 79 — seven points below the 86 the 3m-default
+        # costs scored.
+        self.assertEqual(score.points, 79)
+        self.assertEqual(score.downtime_min, 58)
+        self.assertEqual(score.error_budget_burn_pct, 134.3)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 8m, eu-west 12m, +24m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 8, "eu-west": 12})
+
+    def test_default_cost_run_scores_86(self):
+        default = replace(get("webhook-retry-dedup-failure"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 7m, 10m and
+        # 13m for a 9m total, mitigation at 43m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 43)
+        self.assertEqual(result.score.time_to_resolve_min, 58)
+        self.assertEqual(result.score.points, 86)
+        self.assertEqual(result.score.error_budget_burn_pct, 99.5)
+
+    def test_what_if_turning_verification_on_costs_twelve_points(self):
+        base = simulate(get("webhook-retry-dedup-failure"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 79)
+        self.assertEqual(outcome.points_delta, -12)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("webhook-retry-dedup-failure"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 30\nresolve 15\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("webhook-retry-dedup-failure"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 79)
+        plain_drill = run_drill(
+            get("webhook-retry-dedup-failure"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 30\nresolve 15\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("webhook-retry-dedup-failure"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 91)
+
+    def test_template_round_trips_webhook_retry_dedup_failure(self):
+        data = scenario_to_dict(
+            get("webhook-retry-dedup-failure"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"webhook-retry-dedup-failure": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["webhook-retry-dedup-failure"],
+                         get("webhook-retry-dedup-failure"))
+
+    def test_shift_runs_webhook_retry_dedup_failure_like_a_run(self):
+        # webhook-retry-dedup-failure burns 78.7% of the budget and
+        # disk-full another 53.2%, so a shift that schedules it
+        # first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("webhook-retry-dedup-failure"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [91, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 131.9)
+        # Skipped incidents count as 0 in the shift mean:
+        # (91 + 96 + 0) / 3 = 62.3.
+        self.assertEqual(shift.shift_points, 62.3)
+        verified = simulate_shift(
+            [get("webhook-retry-dedup-failure")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [79])
+        self.assertEqual(verified.total_burn_pct, 134.3)
+
+    def test_cli_runs_webhook_retry_dedup_failure(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "webhook-retry-dedup-failure"]), 0)
+        self.assertIn("91/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "webhook-retry-dedup-failure",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     24m "
+            "(us-east 4m, us-west 8m, eu-west 12m)", out)
+        self.assertIn("79/100", out)
+
+
 class TestBgpRouteLeakScenario(unittest.TestCase):
     """bgp-route-leak: a peering change announces a more-specific
     prefix for checkout from a small PoP with no checkout
@@ -14300,7 +14520,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.93.0", text)
+        self.assertIn("Generated by incident-lab 0.94.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -14503,7 +14723,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.93.0")
+                         "incident-lab 0.94.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -15164,7 +15384,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.93.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.94.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

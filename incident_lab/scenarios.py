@@ -3301,6 +3301,88 @@ SCENARIOS = {
             "split shifts as TTLs expire at different times",
         ),
     ),
+    "webhook-retry-dedup-failure": Scenario(
+        name="webhook-retry-dedup-failure",
+        service="webhooks-dispatch",
+        title="Webhook dispatcher retries without a dedup key, so subscribers get every event twice",
+        severity="high",
+        description=(
+            "A deploy to our own outbound webhook dispatcher "
+            "changes the retry path so a failed delivery is "
+            "retried without its idempotency key — the dedup-store "
+            "lookup is skipped on retry — so when a big "
+            "subscriber's endpoint starts timing out, every "
+            "timed-out event is redelivered as a brand-new event "
+            "and the subscriber processes each order-confirmed "
+            "event two or three times: duplicate charges, "
+            "duplicate shipments, duplicate receipts. The provider "
+            "is up and the queue drains fine, so this is not the "
+            "provider outage of webhook-outage, where nothing "
+            "delivers at all; and it is not the retry flood of "
+            "retry-storm, where the retries rate-limit the "
+            "provider and again nothing delivers; and the "
+            "duplicates land live on subscribers, not as doubled "
+            "rows in the warehouse the way etl-replay-double-count "
+            "replays them. There is no clean alert, because the "
+            "delivery success rate is 100% and the queue is empty, "
+            "so nobody knows subscribers are double-processing "
+            "until partners report duplicate charges and a sample "
+            "of delivered payloads shows the same event id three "
+            "times; the team has to stop the retry loop, restore "
+            "the idempotency key on every retry and ask subscribers "
+            "to dedup on the event id, because restarting the "
+            "dispatcher alone just replays the same retries without "
+            "their keys and waiting for the subscriber to recover "
+            "leaves another day of duplicates landing. The fix is "
+            "only real once a test event is delivered exactly once "
+            "in every region: the check takes 4m in us-east, 8m in "
+            "us-west and 12m in eu-west, where the subscriber's EU "
+            "endpoint takes longest to confirm an exactly-once "
+            "delivery before it trusts the feed again."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=30,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test event has to be delivered exactly once region by
+        # region at the price each region's subscriber endpoint
+        # charges — 4m in us-east, 8m in us-west and 12m in
+        # eu-west, where the subscriber's EU endpoint takes
+        # longest to confirm an exactly-once delivery before it
+        # trusts the feed again. The total is 24m, 15m more than
+        # the 3m default, so the verified run scores 79/100 where
+        # the default-cost run scored 86.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "Check the duplicate rate, not the delivery rate: "
+            "deliveries are succeeding at 100% and the queue is "
+            "empty — the same event id is landing two or three "
+            "times, so look at what subscribers received, not "
+            "what the queue sent.",
+            "Look at the retry path, not the provider: the deploy "
+            "changed retries to skip the dedup-store lookup, so "
+            "every retried event goes out as a brand-new delivery "
+            "— stop the retry loop before draining anything.",
+            "Restore the idempotency key on every retry and "
+            "confirm a test event is delivered exactly once in "
+            "every region before declaring the incident mitigated; "
+            "the eu-west subscriber endpoint takes longest to "
+            "confirm an exactly-once delivery.",
+        ),
+        impact_stages=(
+            "Events delivered twice: timed-out webhooks retried "
+            "without their dedup key, subscribers processing the "
+            "same order-confirmed event again",
+            "Duplicate charges and shipments: subscribers act on "
+            "each copy, customers charged twice for one order",
+            "Subscriber trust eroding: partners throttle or block "
+            "the webhook feed while duplicates keep arriving",
+        ),
+    ),
 }
 
 
