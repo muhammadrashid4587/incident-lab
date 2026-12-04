@@ -12272,6 +12272,216 @@ class TestEtlReplayDoubleCountScenario(unittest.TestCase):
         self.assertIn("78/100", out)
 
 
+class TestEtlWatermarkStuckLateDropScenario(unittest.TestCase):
+    """etl-watermark-stuck-late-drop: a stalled source partition
+    freezes the streaming ETL job's event-time watermark, so every
+    event arriving after the frozen watermark is treated as too
+    late and silently dropped while the job stays green and
+    exits 0.
+
+    The primary acks on time in 5m, mitigates in 25m and scores
+    93, burning 69.4% of the monthly error budget. Confirming
+    a fresh row has landed in every region costs 27m — 6m in
+    us-east, 9m in us-west and 12m in eu-west, where the
+    warehouse replica takes longest to refresh before a row
+    count confirms the landing — so mitigation lands at 57m
+    and the score drops to 79, 9 points below the 88 the
+    3m-default costs scored, and the burn reaches 131.9%.
+    """
+
+    def test_etl_watermark_stuck_late_drop_scenario(self):
+        scenario = get("etl-watermark-stuck-late-drop")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "data-platform")
+        self.assertEqual(scenario.ack_delay_min, (5,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 27)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_93(self):
+        result = simulate(get("etl-watermark-stuck-late-drop"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 5m
+        # after being paged, exactly inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 5)
+        self.assertEqual(score.time_to_mitigate_min, 30)
+        self.assertEqual(score.time_to_resolve_min, 45)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (5m to ack inside the 5m
+        # grace) - 7 (30m to mitigate past the 15m grace,
+        # halved) = 93.
+        self.assertEqual(score.points, 93)
+        # Downtime 30m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 30)
+        self.assertEqual(score.error_budget_burn_pct, 69.4)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("etl-watermark-stuck-late-drop").impact_stages[:1]))
+
+    def test_verified_per_region_scores_79(self):
+        result = simulate(get("etl-watermark-stuck-late-drop"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 27)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 12})
+        # The primary acks at 5m, so the checks land at 11m,
+        # 20m and 32m: the 12m eu-west check is what pushes
+        # mitigation to 57m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(11, "us-east"), (20, "us-west"),
+             (32, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (6m)",
+             "fix confirmed in us-west (9m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 57)
+        self.assertEqual(score.time_to_resolve_min, 72)
+        # 100 - 0 - 0 - 21 (57m to mitigate past the 15m grace,
+        # halved) = 79 — nine points below the 88 the 3m-default
+        # costs scored.
+        self.assertEqual(score.points, 79)
+        self.assertEqual(score.downtime_min, 57)
+        self.assertEqual(score.error_budget_burn_pct, 131.9)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 6m, us-west 9m, eu-west 12m, +27m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 6, "us-west": 9, "eu-west": 12})
+
+    def test_default_cost_run_scores_88(self):
+        default = replace(get("etl-watermark-stuck-late-drop"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 8m, 11m and
+        # 14m for a 9m total, mitigation at 39m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(8, "us-east"), (11, "us-west"),
+             (14, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 39)
+        self.assertEqual(result.score.time_to_resolve_min, 54)
+        self.assertEqual(result.score.points, 88)
+        self.assertEqual(result.score.error_budget_burn_pct, 90.3)
+
+    def test_what_if_turning_verification_on_costs_fourteen_points(self):
+        base = simulate(get("etl-watermark-stuck-late-drop"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 79)
+        self.assertEqual(outcome.points_delta, -14)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("etl-watermark-stuck-late-drop"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 5\nmitigate 25\nresolve 15\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("etl-watermark-stuck-late-drop"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 79)
+        plain_drill = run_drill(
+            get("etl-watermark-stuck-late-drop"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 5\nmitigate 25\nresolve 15\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("etl-watermark-stuck-late-drop"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 93)
+
+    def test_template_round_trips_etl_watermark_stuck_late_drop(self):
+        data = scenario_to_dict(
+            get("etl-watermark-stuck-late-drop"))
+        self.assertEqual(data["ack_delay_min"], [5])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"etl-watermark-stuck-late-drop": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["etl-watermark-stuck-late-drop"],
+                         get("etl-watermark-stuck-late-drop"))
+
+    def test_shift_runs_etl_watermark_stuck_late_drop_like_a_run(self):
+        # etl-watermark-stuck-late-drop burns 69.4% of the budget
+        # and disk-full another 53.2%, so a shift that schedules
+        # it first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("etl-watermark-stuck-late-drop"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [93, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 122.7)
+        # Skipped incidents count as 0 in the shift mean:
+        # (93 + 96 + 0) / 3 = 63.0.
+        self.assertEqual(shift.shift_points, 63.0)
+        verified = simulate_shift(
+            [get("etl-watermark-stuck-late-drop")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [79])
+        self.assertEqual(verified.total_burn_pct, 131.9)
+
+    def test_cli_runs_etl_watermark_stuck_late_drop(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "etl-watermark-stuck-late-drop"]), 0)
+        self.assertIn("93/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "etl-watermark-stuck-late-drop",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     27m "
+            "(us-east 6m, us-west 9m, eu-west 12m)", out)
+        self.assertIn("79/100", out)
+
+
 class TestKeyRotationScenario(unittest.TestCase):
     """key-rotation: a KMS key rotation breaks saved-card decryption.
 
@@ -13036,7 +13246,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.87.0", text)
+        self.assertIn("Generated by incident-lab 0.88.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -13239,7 +13449,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.87.0")
+                         "incident-lab 0.88.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -13900,7 +14110,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.87.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.88.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

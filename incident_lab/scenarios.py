@@ -2841,6 +2841,79 @@ SCENARIOS = {
             "restated",
         ),
     ),
+    "etl-watermark-stuck-late-drop": Scenario(
+        name="etl-watermark-stuck-late-drop",
+        service="data-platform",
+        title="Streaming ETL watermark freezes and late events are dropped",
+        severity="high",
+        description=(
+            "A source partition stalls and the streaming ETL "
+            "job's event-time watermark stops advancing, so "
+            "every event arriving after the frozen watermark is "
+            "treated as too late and silently dropped: the "
+            "warehouse stops receiving new rows for that stream "
+            "while the job itself stays green, exits 0 and "
+            "reports success, because its rows-processed metric "
+            "only counts rows it accepted, not the ones it "
+            "discarded as late. There is no clean alert, because "
+            "the job's health check watches the exit code and "
+            "the row counts it does report, so nobody knows the "
+            "stream went stale until the morning dashboards show "
+            "yesterday's numbers; the team has to unstick the "
+            "stalled partition, reset the watermark and backfill "
+            "the dropped window, because re-running the job "
+            "against the same frozen watermark just drops the "
+            "same events again and waiting for the next window "
+            "leaves another day of events missing from the "
+            "warehouse. The fix is only real once a fresh row is "
+            "confirmed landed in every region: the check takes "
+            "6m in us-east, 9m in us-west and 12m in eu-west, "
+            "where the warehouse replica takes longest to "
+            "refresh before a row count confirms the landing."
+        ),
+        ack_delay_min=(5,),
+        mitigate_delay_min=25,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # fresh row has to be confirmed landed region by region
+        # at the price each region's warehouse charges — 6m in
+        # us-east, 9m in us-west and 12m in eu-west, where the
+        # warehouse replica takes longest to refresh before a
+        # row count confirms the landing. The total is 27m, 18m
+        # more than the 3m default, so the verified run scores
+        # 79/100 where the default-cost run scored 88.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 9, "eu-west": 12,
+        },
+        hints=(
+            "Check the row counts, not the exit code: a job that "
+            "exits 0 while its destination stops growing is the "
+            "silent failure — compare what landed against what "
+            "the source produced.",
+            "Look at the watermark, not the load: a stalled "
+            "source partition froze the event-time watermark, so "
+            "every event after it is treated as too late and "
+            "dropped.",
+            "Unstick the stalled partition, reset the watermark "
+            "and backfill the dropped window, then confirm a "
+            "fresh row has landed in every region before "
+            "declaring the incident mitigated; the eu-west "
+            "warehouse replica takes longest to refresh.",
+        ),
+        impact_stages=(
+            "Events dropped as late: the frozen watermark "
+            "discards every event arriving after it and the "
+            "warehouse stops receiving new rows",
+            "Dashboards stale: the morning reports still show "
+            "yesterday's numbers while the source keeps "
+            "producing events that never land",
+            "Warehouse diverging: downstream teams act on stale "
+            "data and the dropped window grows past a full day "
+            "of events",
+        ),
+    ),
 }
 
 
