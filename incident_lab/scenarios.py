@@ -2914,6 +2914,84 @@ SCENARIOS = {
             "of events",
         ),
     ),
+    "object-storage-lifecycle-purge": Scenario(
+        name="object-storage-lifecycle-purge",
+        service="object-storage",
+        title="Lifecycle rule deletes live production objects",
+        severity="high",
+        description=(
+            "A lifecycle rule meant to expire 90-day-old "
+            "staging objects gets its prefix edited from "
+            "staging/tmp/ to prod/ during a cleanup ticket, so "
+            "the bucket's lifecycle engine starts deleting live "
+            "production objects — user uploads, signed report "
+            "PDFs and invoice attachments — on its nightly "
+            "sweep: the deletes are legitimate API calls, so "
+            "nothing errors and the storage API keeps answering "
+            "200, and the app only notices when downloads start "
+            "returning 404 for files that existed yesterday, "
+            "because the health check probes the gateway, which "
+            "is fine, and the object count it reports only "
+            "counts what is left, not what was deleted. There "
+            "is no clean alert, because the delete rate looks "
+            "like a normal retention sweep at first, so nobody "
+            "knows live data is being purged until support "
+            "tickets pile up for missing files; the team has to "
+            "disable the lifecycle rule, restore the deleted "
+            "versions from bucket versioning and re-verify the "
+            "objects exist, because re-enabling the rule with "
+            "the same prefix just deletes the restored objects "
+            "again and waiting for the next nightly sweep leaves "
+            "another day of live data gone. The fix is only "
+            "real once a restored object is confirmed "
+            "downloadable in every region: the check takes 5m "
+            "in us-east, 9m in us-west and 13m in eu-west, "
+            "where the versioned restore queue is longest "
+            "before a HEAD request confirms the object is back."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=35,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # restored object has to be confirmed downloadable
+        # region by region at the price each region's restore
+        # queue charges — 5m in us-east, 9m in us-west and 13m
+        # in eu-west, where the versioned restore queue is
+        # longest before a HEAD request confirms the object is
+        # back. The total is 27m, 18m more than the 3m default,
+        # so the verified run scores 75/100 where the
+        # default-cost run scored 84.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "Check what was deleted, not whether the gateway is "
+            "up: a storage API answering 200 while downloads "
+            "404 is the silent failure — compare the object "
+            "listing against yesterday's inventory.",
+            "Look at the lifecycle rule, not the app: a prefix "
+            "edit turned a staging retention sweep into a purge "
+            "of live production objects.",
+            "Disable the lifecycle rule, restore the deleted "
+            "versions from bucket versioning and re-verify a "
+            "restored object downloads in every region before "
+            "declaring the incident mitigated; the eu-west "
+            "restore queue is longest.",
+        ),
+        impact_stages=(
+            "Live objects deleted: the lifecycle sweep deletes "
+            "production uploads and attachments and downloads "
+            "start returning 404",
+            "Files missing: support tickets pile up for files "
+            "that existed yesterday while the delete rate looks "
+            "like normal retention",
+            "Data loss spreading: every nightly sweep deletes "
+            "another day of live objects and the restores lag "
+            "behind the purge",
+        ),
+    ),
 }
 
 
