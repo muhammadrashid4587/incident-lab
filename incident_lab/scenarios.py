@@ -3069,6 +3069,82 @@ SCENARIOS = {
             "reaches the service",
         ),
     ),
+    "replica-lag-stale-reads": Scenario(
+        name="replica-lag-stale-reads",
+        service="orders-db-replica",
+        title="Read replica lag grows and serves stale order status",
+        severity="high",
+        description=(
+            "A long-running analytics query blocks replication "
+            "apply on the orders read replica, so the replica "
+            "falls further and further behind the primary while "
+            "still answering every read: customers who just "
+            "paid see their order stuck on processing, support "
+            "sees the payment but not the order, and the "
+            "dashboards that read from the replica show "
+            "yesterday's numbers. There is no clean alert, "
+            "because the lag metric is a five-minute average "
+            "and the replica still answers queries, so the lag "
+            "looks like normal jitter until the support queue "
+            "fills with customers saying they paid but their "
+            "order never arrived; the team has to kill the "
+            "blocking analytics query, let the replica catch "
+            "up and temporarily route reads to the primary, "
+            "because restarting the replica alone just replays "
+            "the same blocking query and waiting for the next "
+            "analytics window leaves another hour of stale "
+            "reads. The fix is only real once a canary write "
+            "on the primary is confirmed readable on the "
+            "replica in every region: the check takes 5m in "
+            "us-east, 8m in us-west and 12m in eu-west, where "
+            "the replica takes longest to drain its apply "
+            "queue before a read confirms the write is visible."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=35,
+        resolve_delay_min=20,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # canary write has to be confirmed readable on the
+        # replica region by region at the price each region's
+        # apply queue charges — 5m in us-east, 8m in us-west
+        # and 12m in eu-west, where the replica takes longest
+        # to drain its apply queue before a read confirms the
+        # write is visible. The total is 25m, 16m more than
+        # the 3m default, so the verified run scores 76/100
+        # where the default-cost run scored 84.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "Check the data, not the database: a healthy "
+            "replica that answers every query can still be "
+            "hours behind — compare the newest order the "
+            "replica returns against the primary.",
+            "Look at replication apply, not the lag number: "
+            "a long-running analytics query blocking the "
+            "apply thread is what freezes the replica, and "
+            "the averaged lag metric hides it.",
+            "Kill the blocking query, let the replica catch "
+            "up and route reads to the primary meanwhile, "
+            "then re-verify a canary write is readable on "
+            "the replica in every region before declaring "
+            "the incident mitigated; the eu-west replica "
+            "takes longest to drain its apply queue.",
+        ),
+        impact_stages=(
+            "Orders look stuck: customers who just paid see "
+            "their order stuck on processing while the "
+            "replica keeps answering reads",
+            "Support queue fills: tickets pile up for paid "
+            "orders that never arrived while the lag looks "
+            "like normal jitter",
+            "Data diverging: the replica falls further behind "
+            "the primary and every read shows an older "
+            "picture of the business",
+        ),
+    ),
 }
 
 
