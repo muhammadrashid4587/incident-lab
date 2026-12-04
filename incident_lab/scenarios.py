@@ -2337,6 +2337,81 @@ SCENARIOS = {
             "requests time out",
         ),
     ),
+    "third-party-api-quota-outage": Scenario(
+        name="third-party-api-quota-outage",
+        service="checkout-tax",
+        title="Third-party tax API quota exhausted",
+        severity="critical",
+        description=(
+            "Every checkout prices tax through a third-party "
+            "tax API, and the month's quota is gone: a bulk "
+            "import job burned most of it overnight, and a "
+            "retry loop in the new deploy spent the rest "
+            "hammering the vendor on every failure, so every "
+            "tax lookup now answers 429 and no order can "
+            "complete. There is no clean alert, because the "
+            "429s look like the vendor having a bad day at "
+            "first, so the team has to fail over to the "
+            "in-house fallback tax table and ask the vendor "
+            "for an emergency quota increase, because waiting "
+            "for the vendor to raise the quota leaves "
+            "checkout down for the whole negotiation, and "
+            "retrying the vendor just spends quota that is "
+            "not there. The primary acks in 3m against the "
+            "standard policy's 5m window, then fails over to "
+            "the fallback table while the impact grows from "
+            "checkout stalling to orders queueing to checkout "
+            "failing. The fix is only real once a test order "
+            "prices tax correctly in every region: the check "
+            "takes 3m in us-east, 5m in us-west and 9m in "
+            "eu-west, where the VAT rates come from the "
+            "vendor's rate card and take longest to re-fetch."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a test order has to price tax correctly region by
+        # region at the price each region's rate source
+        # charges — 3m in us-east, 5m in us-west and 9m in
+        # eu-west, where the VAT rates come from the vendor's
+        # rate card and take longest to re-fetch. The total
+        # is 17m, 8m more than the 3m default, so the verified
+        # run scores 85/100 where the default-cost run scored
+        # 89.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 5, "eu-west": 9,
+        },
+        hints=(
+            "Check the vendor's quota dashboard before "
+            "blaming the network: a 429 on every tax lookup "
+            "with a flat error rate is an exhausted quota, "
+            "not a flaky connection — confirm how much of "
+            "the month's allowance is left before debugging "
+            "the client.",
+            "Fail over to the in-house fallback tax table "
+            "first: cached rates let checkout complete while "
+            "the vendor quota is renegotiated, and waiting "
+            "for the vendor to raise the quota leaves "
+            "checkout down for the whole negotiation.",
+            "Confirm a test order prices tax correctly in "
+            "every region before declaring the incident "
+            "mitigated; the eu-west VAT rates come from the "
+            "vendor's rate card and take longest to "
+            "re-fetch, and a region still 429ing keeps its "
+            "checkouts failing.",
+        ),
+        impact_stages=(
+            "Checkout stalling: tax lookups 429 and orders "
+            "cannot complete",
+            "Orders queueing: the checkout queue backs up "
+            "while tax stays down",
+            "Checkout failing: queued orders time out and "
+            "customers abandon their carts",
+        ),
+    ),
 }
 
 
