@@ -2488,6 +2488,75 @@ SCENARIOS = {
             "users give up and leave",
         ),
     ),
+    "rate-limiter-misfire": Scenario(
+        name="rate-limiter-misfire",
+        service="checkout-gateway",
+        title="Rate limiter throttles all checkout traffic",
+        severity="critical",
+        description=(
+            "A config change to the API gateway's rate limiter "
+            "drops the global checkout limit from 1000 requests "
+            "a minute per client to 10, so every checkout "
+            "request past the tenth answers 429 and no order "
+            "can complete. There is no clean alert, because the "
+            "429s look like clients retrying too hard at first, "
+            "so the team has to raise the limit back and drain "
+            "the queue of throttled requests, because raising "
+            "the limit without draining the backlog just lets "
+            "the queued retries re-trigger the limiter and "
+            "waiting for the limit to refill leaves checkout "
+            "throttled — the bucket refills far slower than the "
+            "backlog drains. The primary acks in 3m against the "
+            "standard policy's 5m window, then raises the limit "
+            "while the impact grows from checkout throttling to "
+            "orders queueing to checkout failing. The fix is "
+            "only real once a test checkout clears in every "
+            "region: the check takes 3m in us-east, 5m in "
+            "us-west and 8m in eu-west, where the limiter's "
+            "distributed counters take longest to converge."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=22,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a test checkout has to clear region by region at the
+        # price each region's limiter charges — 3m in us-east,
+        # 5m in us-west and 8m in eu-west, where the limiter's
+        # distributed counters take longest to converge. The
+        # total is 16m, 7m more than the 3m default, so the
+        # verified run scores 87/100 where the default-cost
+        # run scored 91.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 5, "eu-west": 8,
+        },
+        hints=(
+            "Check the gateway's rate-limit counters before "
+            "blaming the clients: a limit dropped from 1000 to "
+            "10 requests a minute means the 429s are the "
+            "limiter, not abusive traffic — confirm the "
+            "effective limit before tuning the clients.",
+            "Raise the limit back and drain the throttled queue "
+            "first: the queued retries re-trigger the limiter "
+            "if the backlog is left standing, and raising the "
+            "limit without draining it just lets the flood hit "
+            "the new limit again.",
+            "Confirm a test checkout clears in every region "
+            "before declaring the incident mitigated; the "
+            "eu-west limiter counters take longest to converge "
+            "and a region still answering 429 keeps its orders "
+            "throttled.",
+        ),
+        impact_stages=(
+            "Checkout throttled: requests past the limit answer "
+            "429 and orders stall",
+            "Orders queueing: throttled checkouts pile up and "
+            "retries re-trigger the limiter",
+            "Checkout failing: the backlog drains the bucket "
+            "faster than it refills and orders give up",
+        ),
+    ),
 }
 
 
