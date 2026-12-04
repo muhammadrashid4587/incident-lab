@@ -3383,6 +3383,95 @@ SCENARIOS = {
             "the webhook feed while duplicates keep arriving",
         ),
     ),
+    "dependency-release-breakage": Scenario(
+        name="dependency-release-breakage",
+        service="checkout-deps",
+        title="A patch release of the money library changes how amounts serialize, so checkouts with cents fail",
+        severity="high",
+        description=(
+            "A patch release of the shared money library checkout "
+            "depends on — 2.14.1, auto-merged by the dependency "
+            "bot because patch bumps merge without review — "
+            "changes how decimal amounts serialize: amounts that "
+            "used to serialize as exact decimal strings now "
+            "serialize as floats, so $19.99 becomes "
+            "19.989999999999998 and the payments API rejects the "
+            "malformed amounts, while whole-dollar orders still "
+            "go through, so checkout fails only for orders with "
+            "cents — which is nearly all of them. Our own code did "
+            "not change, so this is not the own-code regression of "
+            "deploy-regression, where a deploy we shipped broke "
+            "search; and the registry is up and pulls work fine, "
+            "so this is not the pull failure of "
+            "container-registry-outage, where nothing can be "
+            "deployed at all; and the payment processor is up and "
+            "accepting charges, so this is not the provider outage "
+            "of payment-processor-outage — the processor is "
+            "rejecting the amounts we send it, not failing to "
+            "answer. There is no clean alert, because the deploy "
+            "that pulled the new version was a routine dependency "
+            "bump with no code change, the error rate climbs only "
+            "on orders with cents, and the 500s look like a flaky "
+            "processor at first, so nobody knows a library changed "
+            "the wire format until support tickets pile up for "
+            "failed checkouts and a diff of the lockfile shows the "
+            "money library moved from 2.14.0 to 2.14.1; the team "
+            "has to pin the library back to 2.14.0, redeploy, and "
+            "refund or retry the failed orders, because rolling "
+            "back the whole deploy changes nothing — the deploy "
+            "itself is fine, the dependency is the break — and "
+            "waiting for the upstream maintainer to yank the "
+            "release leaves another day of checkouts failing on "
+            "cents. The fix is only real once a test checkout "
+            "with a cents amount completes in every region: the "
+            "check takes 5m in us-east, 9m in us-west and 14m in "
+            "eu-west, where the EU checkout workers hold the "
+            "cached library longest before they pick up the pinned "
+            "version."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=36,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test checkout with a cents amount has to complete region
+        # by region at the price each region's checkout fleet
+        # charges — 5m in us-east, 9m in us-west and 14m in
+        # eu-west, where the EU checkout workers hold the cached
+        # library longest before they pick up the pinned version.
+        # The total is 28m, 19m more than the 3m default, so the
+        # verified run scores 74/100 where the default-cost run
+        # scored 83.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "Check the lockfile, not the deploy: no code changed "
+            "in the last deploy, but the money library moved from "
+            "2.14.0 to 2.14.1 on an auto-merged patch bump — diff "
+            "the dependency versions before rolling anything back.",
+            "Look at which orders fail, not how many: whole-dollar "
+            "orders go through and orders with cents fail, so the "
+            "wire format changed — the amounts are serializing as "
+            "floats, not exact decimals.",
+            "Pin the library back to 2.14.0 and redeploy, then "
+            "confirm a test checkout with a cents amount completes "
+            "in every region before declaring the incident "
+            "mitigated; the eu-west workers take longest to pick "
+            "up the pinned version.",
+        ),
+        impact_stages=(
+            "Checkouts failing on cents: orders with non-whole "
+            "amounts rejected, whole-dollar orders still going "
+            "through",
+            "Revenue stalling: nearly every order carries cents, "
+            "so the checkout error rate climbs and carts abandon",
+            "Refunds and retries piling up: failed orders need "
+            "refunding or retrying while customers retry on their "
+            "own and risk double charges",
+        ),
+    ),
 }
 
 
