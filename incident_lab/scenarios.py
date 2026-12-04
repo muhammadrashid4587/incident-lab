@@ -3224,6 +3224,83 @@ SCENARIOS = {
             "checkouts grows",
         ),
     ),
+    "dns-stale-record-migration": Scenario(
+        name="dns-stale-record-migration",
+        service="storefront-dns",
+        title="Stale DNS record sends traffic to the decommissioned origin after migration",
+        severity="high",
+        description=(
+            "A datacenter migration moves the storefront to a new "
+            "origin and updates the DNS record — but the old record "
+            "was published with a 24-hour TTL, so resolvers "
+            "worldwide keep answering the old address and send "
+            "shoppers to the decommissioned origin, which refuses "
+            "the connection, while the new origin is healthy and "
+            "DNS itself answers correctly: every lookup returns a "
+            "valid record, just the stale one. There is no clean "
+            "alert, because the DNS health check queries the "
+            "authoritative server, which serves the new record, "
+            "and the origin health check probes the new origin, "
+            "which is up, so nobody knows a slice of customers "
+            "cannot reach the site until support tickets pile up "
+            "from shoppers who see the site as down and a lookup "
+            "from a public resolver shows the old IP; the team has "
+            "to re-announce the old IP from the new origin and get "
+            "the big public resolvers to flush, because waiting "
+            "out the 24-hour TTL leaves a day of shoppers hitting "
+            "a dead origin and flushing caches alone only helps "
+            "the resolvers that honour the request. The fix is "
+            "only real once a lookup from a cold public resolver "
+            "returns the new address in every region: the check "
+            "takes 5m in us-east, 9m in us-west and 13m in "
+            "eu-west, where the big ISP resolvers hold the old "
+            "record longest before it expires."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=35,
+        resolve_delay_min=20,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # lookup from a cold public resolver has to return the
+        # new address region by region at the price each
+        # region's resolvers charge — 5m in us-east, 9m in
+        # us-west and 13m in eu-west, where the big ISP
+        # resolvers hold the old record longest before it
+        # expires. The total is 27m, 18m more than the 3m
+        # default, so the verified run scores 75/100 where the
+        # default-cost run scored 84.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "Check the answer, not the server: DNS is answering "
+            "and the new origin is healthy — query a public "
+            "resolver and compare the IP it returns against the "
+            "new origin's address.",
+            "Look at the TTL, not the record: the old record was "
+            "published with a 24-hour TTL, so resolvers keep "
+            "serving the stale address until it expires — the "
+            "migration moved the service but not the cached "
+            "answers.",
+            "Re-announce the old IP from the new origin and get "
+            "the big public resolvers to flush, then confirm a "
+            "lookup from a cold public resolver returns the new "
+            "address in every region before declaring the "
+            "incident mitigated; the eu-west ISP resolvers hold "
+            "the old record longest.",
+        ),
+        impact_stages=(
+            "Shoppers hitting the dead origin: resolvers return "
+            "the old address and connections are refused while "
+            "the new origin stays healthy",
+            "Support queue fills: customers report the site as "
+            "down while the dashboards stay green",
+            "Traffic split by resolver: some regions reach the "
+            "new origin and some still hit the dead one, and the "
+            "split shifts as TTLs expire at different times",
+        ),
+    ),
 }
 
 
