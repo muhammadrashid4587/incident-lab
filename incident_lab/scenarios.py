@@ -3145,6 +3145,85 @@ SCENARIOS = {
             "picture of the business",
         ),
     ),
+    "grpc-deadline-cascade": Scenario(
+        name="grpc-deadline-cascade",
+        service="checkout-grpc",
+        title="gRPC deadline propagation starves checkout calls",
+        severity="high",
+        description=(
+            "A new release makes the checkout gateway propagate "
+            "the caller's remaining deadline to every downstream "
+            "gRPC hop, so one slow inventory lookup eats the "
+            "whole budget and every checkout call in the chain "
+            "fails with DEADLINE_EXCEEDED while each service on "
+            "its own looks healthy: checkouts time out for "
+            "customers, the gateway retries the timed-out calls "
+            "and the retries eat the remaining budget too, and "
+            "the failures back up into the mobile app. There is "
+            "no clean alert, because every service reports "
+            "healthy latency on its own and the deadline errors "
+            "look like an overloaded inventory service at first, "
+            "so nobody knows the deadline is being spent before "
+            "the call reaches the slow hop until a trace shows "
+            "the budget gone on arrival; the team has to give "
+            "each hop its own timeout budget, stop propagating "
+            "the caller's deadline verbatim and shed the "
+            "retries, because raising the deadline alone just "
+            "moves the failure later and restarting the slow "
+            "service alone leaves the next slow hop eating the "
+            "budget. The fix is only real once a canary "
+            "checkout completes inside its deadline in every "
+            "region: the check takes 6m in us-east, 9m in "
+            "us-west and 14m in eu-west, where the slowest "
+            "downstream hop takes longest to re-tune before a "
+            "probe confirms the call completes inside its "
+            "deadline."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=30,
+        resolve_delay_min=25,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # canary checkout has to complete inside its deadline
+        # region by region at the price each region's slowest
+        # hop charges — 6m in us-east, 9m in us-west and 14m
+        # in eu-west, where the slowest downstream hop takes
+        # longest to re-tune before a probe confirms the call
+        # completes inside its deadline. The total is 29m, 20m
+        # more than the 3m default, so the verified run scores
+        # 77/100 where the default-cost run scored 87.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "Read the error, not the latency: DEADLINE_EXCEEDED "
+            "on every hop means the deadline is being spent "
+            "before the call reaches the slow service — trace "
+            "one call and watch where its budget goes.",
+            "Look at the deadline, not the service: the gateway "
+            "propagates the caller's remaining deadline to every "
+            "downstream hop, so one slow hop consumes the whole "
+            "budget for the entire chain.",
+            "Give each hop its own budget, stop propagating the "
+            "caller's deadline verbatim and shed the retries, "
+            "then re-verify a canary checkout completes inside "
+            "its deadline in every region before declaring the "
+            "incident mitigated; the eu-west hop takes longest "
+            "to re-tune.",
+        ),
+        impact_stages=(
+            "Checkouts timing out: every checkout call fails "
+            "with DEADLINE_EXCEEDED while each service looks "
+            "healthy on its own",
+            "Retries amplifying: the gateway retries the "
+            "timed-out calls and the retries eat the remaining "
+            "deadline budget too",
+            "Cascade spreading: the deadline failures back up "
+            "into the mobile app and the queue of stuck "
+            "checkouts grows",
+        ),
+    ),
 }
 
 

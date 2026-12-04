@@ -12693,6 +12693,218 @@ class TestReplicaLagStaleReadsScenario(unittest.TestCase):
         self.assertIn("76/100", out)
 
 
+class TestGrpcDeadlineCascadeScenario(unittest.TestCase):
+    """grpc-deadline-cascade: the checkout gateway propagates
+    the caller's remaining deadline to every downstream gRPC
+    hop, so one slow inventory lookup eats the whole budget
+    and every checkout call in the chain fails with
+    DEADLINE_EXCEEDED while each service on its own looks
+    healthy.
+
+    The primary acks on time in 3m, mitigates in 30m and scores
+    91, burning 76.4% of the monthly error budget. Confirming
+    a canary checkout completes inside its deadline in every
+    region costs 29m — 6m in us-east, 9m in us-west and 14m in
+    eu-west, where the slowest downstream hop takes longest to
+    re-tune before a probe confirms the call completes inside
+    its deadline — so mitigation lands at 62m and the score
+    drops to 77, 14 points below the 87 the 3m-default costs
+    scored, and the burn reaches 143.5%.
+    """
+
+    def test_grpc_deadline_cascade_scenario(self):
+        scenario = get("grpc-deadline-cascade")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "checkout-grpc")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 14})
+        self.assertEqual(scenario.verify_delay_min_total(), 29)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_91(self):
+        result = simulate(get("grpc-deadline-cascade"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 3m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 33)
+        self.assertEqual(score.time_to_resolve_min, 58)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (3m to ack inside the 5m
+        # grace) - 9 (33m to mitigate past the 15m grace,
+        # halved) = 91.
+        self.assertEqual(score.points, 91)
+        # Downtime 33m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 33)
+        self.assertEqual(score.error_budget_burn_pct, 76.4)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("grpc-deadline-cascade").impact_stages[:1]))
+
+    def test_verified_per_region_scores_77(self):
+        result = simulate(get("grpc-deadline-cascade"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 29)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 14})
+        # The primary acks at 3m, so the checks land at 9m,
+        # 18m and 32m: the 14m eu-west check is what pushes
+        # mitigation to 62m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(9, "us-east"), (18, "us-west"),
+             (32, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (6m)",
+             "fix confirmed in us-west (9m)",
+             "fix confirmed in eu-west (14m)"])
+        self.assertEqual(score.time_to_mitigate_min, 62)
+        self.assertEqual(score.time_to_resolve_min, 87)
+        # 100 - 0 - 0 - 23 (62m to mitigate past the 15m grace,
+        # halved) = 77 — fourteen points below the 87 the
+        # 3m-default costs scored.
+        self.assertEqual(score.points, 77)
+        self.assertEqual(score.downtime_min, 62)
+        self.assertEqual(score.error_budget_burn_pct, 143.5)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 6m, us-west 9m, eu-west 14m, +29m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 6, "us-west": 9, "eu-west": 14})
+
+    def test_default_cost_run_scores_87(self):
+        default = replace(get("grpc-deadline-cascade"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 6m, 9m and
+        # 12m for a 9m total, mitigation at 42m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 42)
+        self.assertEqual(result.score.time_to_resolve_min, 67)
+        self.assertEqual(result.score.points, 87)
+        self.assertEqual(result.score.error_budget_burn_pct, 97.2)
+
+    def test_what_if_turning_verification_on_costs_fourteen_points(self):
+        base = simulate(get("grpc-deadline-cascade"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 77)
+        self.assertEqual(outcome.points_delta, -14)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("grpc-deadline-cascade"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 30\nresolve 25\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("grpc-deadline-cascade"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 77)
+        plain_drill = run_drill(
+            get("grpc-deadline-cascade"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 30\nresolve 25\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("grpc-deadline-cascade"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 91)
+
+    def test_template_round_trips_grpc_deadline_cascade(self):
+        data = scenario_to_dict(
+            get("grpc-deadline-cascade"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 14})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"grpc-deadline-cascade": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["grpc-deadline-cascade"],
+                         get("grpc-deadline-cascade"))
+
+    def test_shift_runs_grpc_deadline_cascade_like_a_run(self):
+        # grpc-deadline-cascade burns 76.4% of the budget and
+        # disk-full another 53.2%, so a shift that schedules it
+        # first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("grpc-deadline-cascade"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [91, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 129.6)
+        # Skipped incidents count as 0 in the shift mean:
+        # (91 + 96 + 0) / 3 = 62.3.
+        self.assertEqual(shift.shift_points, 62.3)
+        verified = simulate_shift(
+            [get("grpc-deadline-cascade")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [77])
+        self.assertEqual(verified.total_burn_pct, 143.5)
+
+    def test_cli_runs_grpc_deadline_cascade(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "grpc-deadline-cascade"]), 0)
+        self.assertIn("91/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "grpc-deadline-cascade",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     29m "
+            "(us-east 6m, us-west 9m, eu-west 14m)", out)
+        self.assertIn("77/100", out)
+
+
 class TestBgpRouteLeakScenario(unittest.TestCase):
     """bgp-route-leak: a peering change announces a more-specific
     prefix for checkout from a small PoP with no checkout
@@ -13877,7 +14089,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.91.0", text)
+        self.assertIn("Generated by incident-lab 0.92.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -14080,7 +14292,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.91.0")
+                         "incident-lab 0.92.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -14741,7 +14953,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.91.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.92.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
