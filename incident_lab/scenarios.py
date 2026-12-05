@@ -3932,6 +3932,91 @@ SCENARIOS = {
             "green",
         ),
     ),
+    "order-id-sequence-exhaustion": Scenario(
+        name="order-id-sequence-exhaustion",
+        service="orders-db",
+        title="A retry loop burns the orders table's 32-bit order-id sequence to the top of its range, so new orders cannot be inserted",
+        severity="high",
+        description=(
+            "A retry loop that calls nextval on every attempt "
+            "burns through the orders table's 32-bit order-id "
+            "sequence until it hits the top of the range, so the "
+            "next order has no ID left to take and every insert "
+            "fails — checkout fails at the final step, after the "
+            "payment is authorised, while the storefront loads, "
+            "reads answer fast and the database reports healthy. "
+            "This is not the exclusive lock of "
+            "db-lock-contention, where writes queue behind one "
+            "runaway query — here no lock is held and nothing is "
+            "waiting, the writes fail outright because the "
+            "sequence is exhausted; and it is not the drained "
+            "pool of connection-pool-exhaustion, where "
+            "connections run out and everything fails — here "
+            "connections are free and reads are fine, only "
+            "inserts fail; and it is not the broken table of "
+            "schema-migration, where a schema change takes a "
+            "lock and writes time out — here the schema never "
+            "changed, the ID space ran out. There is no clean "
+            "alert, because the database health checks run reads "
+            "and pass, the connection pool looks normal, and the "
+            "checkout error rate climbs only on order placement, "
+            "so nobody knows the IDs ran out until support "
+            "tickets pile up from shoppers whose payments went "
+            "through but whose orders never placed and the "
+            "insert errors show the sequence has no values left; "
+            "the team has to alter the sequence and the "
+            "order-id column to bigint and let the queued "
+            "checkouts retry, because restarting the service "
+            "changes nothing — the same exhausted sequence loads "
+            "again — and waiting for the next deploy leaves "
+            "another day of paid orders with nowhere to land. "
+            "The fix is only real once a test order inserts and "
+            "its ID reads back in every region: the check takes "
+            "5m in us-east, 9m in us-west and 14m in eu-west, "
+            "where the replica applies the bigint migration "
+            "slowest before a fresh insert means anything."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=34,
+        resolve_delay_min=18,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test order has to insert and read back region by
+        # region at the price each region's replica charges —
+        # 5m in us-east, 9m in us-west and 14m in eu-west,
+        # where the replica applies the bigint migration
+        # slowest before a fresh insert means anything.
+        # The total is 28m, 19m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "Check the insert, not the connection: reads are "
+            "fast and connections are free — look at what the "
+            "failing checkout writes return, because a sequence "
+            "that has run out fails the insert while the "
+            "database stays healthy.",
+            "Look at the sequence, not the table: the orders "
+            "table is fine and the schema never changed — the "
+            "order-id sequence has hit the top of its 32-bit "
+            "range and there are no IDs left to hand out.",
+            "Alter the sequence and the order-id column to "
+            "bigint and let the queued checkouts retry, then "
+            "confirm a test order inserts and its ID reads back "
+            "in every region before declaring the incident "
+            "mitigated; the eu-west replica applies the "
+            "migration slowest.",
+        ),
+        impact_stages=(
+            "New orders fail at the final insert while the "
+            "storefront and product pages stay up",
+            "Checkout errors climb on order placement while the "
+            "database reports healthy and reads stay fast",
+            "Revenue stalling while every dashboard shows the "
+            "database green and paid orders have nowhere to land",
+        ),
+    ),
 }
 
 
