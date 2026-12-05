@@ -3838,6 +3838,100 @@ SCENARIOS = {
             "look healthy",
         ),
     ),
+    "mtls-ca-bundle-lag": Scenario(
+        name="mtls-ca-bundle-lag",
+        service="service-mesh",
+        title="A certificate rotation ships new mTLS client certificates, but the CA bundle on the sidecars still trusts only the old CA, so every service-to-service handshake fails",
+        severity="high",
+        description=(
+            "A rotation ships new mTLS client certificates "
+            "signed by a new CA, but the CA bundle deployed to "
+            "the service-mesh sidecars lags behind and still "
+            "trusts only the old CA, so every service that "
+            "presents the new certificate fails its mutual TLS "
+            "handshake with a certificate-unknown error — "
+            "checkout's calls to payments fail, payments' calls "
+            "to the ledger fail, and internal traffic answers "
+            "503 while each service's own health check stays "
+            "green and the public edge answers fine. This is "
+            "not the expired edge certificate of cert-expiry, "
+            "where the public TLS certificate lapses and "
+            "external clients cannot connect at all — here the "
+            "edge certificate is valid and shoppers reach "
+            "checkout, only the services cannot talk to each "
+            "other; and it is not the retired KMS key of "
+            "key-rotation, where saved-card decryption breaks "
+            "because data was encrypted under a key that is "
+            "gone — here nothing is encrypted or decrypted "
+            "wrongly, the services reject each other's identity "
+            "before any request is sent; and it is not the "
+            "dropped link of network-partition, where traffic "
+            "physically cannot reach the other datacenter — "
+            "here the network is fine and the packets flow, the "
+            "handshake fails on trust, not on reachability. "
+            "There is no clean alert, because every service "
+            "reports healthy and the failures surface as "
+            "downstream 503s that each team reads as the other "
+            "service being down, so nobody knows the mesh "
+            "itself is broken until someone reads a handshake "
+            "error in a sidecar log and a probe shows the new "
+            "certificate being rejected by a peer that still "
+            "trusts only the old CA; the team has to push the "
+            "updated CA bundle to every sidecar and reload it, "
+            "because restarting a service changes nothing — the "
+            "same stale bundle loads again — and waiting for "
+            "the next rotation leaves another day of internal "
+            "calls failing. The fix is only real once a probe "
+            "call between checkout and payments succeeds in "
+            "every region: the check takes 5m in us-east, 9m "
+            "in us-west and 14m in eu-west, where the sidecars "
+            "pick up the new bundle slowest before a probe "
+            "call means anything."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=37,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # probe call between checkout and payments has to
+        # succeed region by region at the price each region's
+        # sidecars charge — 5m in us-east, 9m in us-west and
+        # 14m in eu-west, where the sidecars pick up the new CA
+        # bundle slowest before a probe call means anything.
+        # The total is 28m, 19m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "Check the handshake, not the service: every "
+            "service reports healthy and the edge answers fine "
+            "— read the sidecar logs for certificate-unknown "
+            "errors, because the mesh can reject a peer's "
+            "identity while both services are up.",
+            "Look at the CA bundle, not the certificate: the "
+            "new client certificate is valid and signed by the "
+            "new CA — the peers still trust only the old CA "
+            "because the bundle on the sidecars lags the "
+            "rotation.",
+            "Push the updated CA bundle to every sidecar and "
+            "reload it, then confirm a probe call between "
+            "checkout and payments succeeds in every region "
+            "before declaring the incident mitigated; the "
+            "eu-west sidecars pick up the new bundle slowest.",
+        ),
+        impact_stages=(
+            "Service-to-service calls fail at the handshake: "
+            "checkout cannot reach payments while every "
+            "service reports healthy",
+            "Internal traffic answers 503 across the mesh while "
+            "each team reads the failures as the other service "
+            "being down",
+            "Orders failing at checkout while the public edge "
+            "stays up and every dashboard reports the services "
+            "green",
+        ),
+    ),
 }
 
 
