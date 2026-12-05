@@ -3567,6 +3567,93 @@ SCENARIOS = {
             "it is",
         ),
     ),
+    "db-lock-contention": Scenario(
+        name="db-lock-contention",
+        service="checkout-db",
+        title="A runaway analytics query holds an exclusive lock on the orders table, so checkout writes queue while reads stay fast",
+        severity="high",
+        description=(
+            "A nightly analytics query that normally finishes in "
+            "seconds started a full scan of the orders table and "
+            "took an exclusive lock on it, so every checkout "
+            "write now queues behind the lock while reads keep "
+            "answering fast from the same table — the database "
+            "is up, connections are plentiful and the product "
+            "pages load, but no order can be placed, because "
+            "each write waits on a lock that is not going to "
+            "clear on its own. This is not the exhausted pool "
+            "of connection-pool-exhaustion, where connections "
+            "run out and everything fails, reads included — "
+            "here connections are free and reads are fine, only "
+            "writes wait; and it is not the failed primary of "
+            "db-failover, where the database is down and "
+            "nothing answers — here the primary is healthy and "
+            "serving reads; and it is not the broken DDL of "
+            "schema-migration, where a schema change breaks "
+            "the table — here the schema never changed, a "
+            "query is holding the lock. There is no clean "
+            "alert, because the database health checks run "
+            "reads and pass, CPU and disk look normal, and the "
+            "checkout error rate climbs only on writes, so "
+            "nobody knows a lock is the cause until support "
+            "tickets pile up from shoppers whose checkouts hang "
+            "and the lock monitor shows one session blocking "
+            "hundreds of writers; the team has to kill the "
+            "runaway query and let the queued writes drain, "
+            "because adding connections changes nothing — the "
+            "writes are waiting on a lock, not a connection — "
+            "and waiting for the query to finish leaves another "
+            "hour of checkouts queued behind it. The fix is "
+            "only real once a test write lands on the orders "
+            "table in every region: the check takes 5m in "
+            "us-east, 9m in us-west and 14m in eu-west, where "
+            "the queued writers take longest to drain before "
+            "a fresh write commits."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=36,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test write has to land on the orders table region by
+        # region at the price each region's queued writers
+        # charge — 5m in us-east, 9m in us-west and 14m in
+        # eu-west, where the queued writers take longest to
+        # drain before a fresh write commits. The total is 28m,
+        # 19m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "Check the lock monitor, not the connection pool: "
+            "connections are free and reads are fast — one "
+            "session is blocking hundreds of writers on the "
+            "orders table, so look for who holds the lock, not "
+            "who is out of connections.",
+            "Look at the long-running queries, not the schema: "
+            "nothing was migrated and nothing was deployed — a "
+            "nightly analytics query took an exclusive lock on "
+            "the orders table, so check what has been running "
+            "longest.",
+            "Kill the runaway query and let the queued writes "
+            "drain, then confirm a test write lands on the "
+            "orders table in every region before declaring the "
+            "incident mitigated; the eu-west writers take "
+            "longest to drain.",
+        ),
+        impact_stages=(
+            "Checkouts hang while the site looks fine: writes "
+            "queue behind the lock on the orders table while "
+            "reads answer fast",
+            "Support queue fills with shoppers whose orders "
+            "never confirm, and the queued writers keep growing "
+            "behind the one blocked session",
+            "Revenue stalling while the storefront looks "
+            "healthy: no order can be placed until the lock "
+            "clears and the queue drains",
+        ),
+    ),
 }
 
 
