@@ -3472,6 +3472,101 @@ SCENARIOS = {
             "own and risk double charges",
         ),
     ),
+    "dnssec-signature-expiry": Scenario(
+        name="dnssec-signature-expiry",
+        service="storefront-dns",
+        title="DNSSEC signatures expired, so validating resolvers reject the storefront while the site loads fine for everyone else",
+        severity="high",
+        description=(
+            "The zone signer stopped re-signing the storefront "
+            "zone — a key rotation left the signing service "
+            "pointing at a retired key, so no fresh signatures "
+            "were published and the RRSIG validity windows lapsed "
+            "one by one — so DNSSEC-validating resolvers now "
+            "return SERVFAIL for the storefront while "
+            "non-validating resolvers answer fine and the site "
+            "itself is healthy, so some customers see the store "
+            "as down and others load it normally, split by which "
+            "resolver their ISP runs. This is not the "
+            "authoritative outage of dns-outage, where DNS "
+            "returns SERVFAIL for every domain and nothing "
+            "resolves anywhere; and it is not the stale record "
+            "of dns-stale-record-migration, where lookups return "
+            "a valid record that points at a dead origin — here "
+            "the record is right and current, the signatures "
+            "proving it are what expired; and it is not the "
+            "expired certificate of cert-expiry, where TLS fails "
+            "after the name resolves — here the name never "
+            "resolves for validating resolvers, so TLS is never "
+            "reached. There is no clean alert, because the "
+            "internal health checks query the company's own "
+            "non-validating resolvers and pass, the origin is up, "
+            "and the failure rate climbs only for customers "
+            "behind validating ISP resolvers, so nobody knows the "
+            "signatures lapsed until support tickets pile up from "
+            "shoppers who see the site as down and a lookup "
+            "through a validating resolver returns SERVFAIL while "
+            "the same lookup through a public resolver answers "
+            "fine; the team has to point the signer at the "
+            "current key, re-sign the zone and publish fresh "
+            "RRSIGs, because re-publishing the zone without fresh "
+            "signatures changes nothing — the records were never "
+            "wrong, the proof was stale — and waiting for the "
+            "next scheduled signing run leaves another day of "
+            "validating resolvers rejecting the storefront. The "
+            "fix is only real once a lookup through a validating "
+            "resolver succeeds in every region: the check takes "
+            "6m in us-east, 10m in us-west and 15m in eu-west, "
+            "where the big ISP resolvers hold the expired "
+            "signatures longest before they accept the fresh ones."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=34,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # lookup through a validating resolver has to succeed
+        # region by region at the price each region's ISP
+        # resolvers charge — 6m in us-east, 10m in us-west and
+        # 15m in eu-west, where the big ISP resolvers hold the
+        # expired signatures longest before they accept the fresh
+        # ones. The total is 31m, 22m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 10, "eu-west": 15,
+        },
+        hints=(
+            "Check which resolvers fail, not whether the site is "
+            "up: the origin is healthy and non-validating "
+            "resolvers answer fine — only DNSSEC-validating "
+            "resolvers return SERVFAIL, so compare a lookup "
+            "through a validating resolver against one through a "
+            "public resolver.",
+            "Look at the signatures, not the records: the A "
+            "record is right and current, but the RRSIG validity "
+            "windows lapsed after the key rotation left the "
+            "signer pointing at a retired key — check when the "
+            "zone was last re-signed.",
+            "Re-sign the zone with the current key and publish "
+            "fresh RRSIGs, then confirm a lookup through a "
+            "validating resolver succeeds in every region before "
+            "declaring the incident mitigated; the eu-west ISP "
+            "resolvers take longest to accept the fresh "
+            "signatures.",
+        ),
+        impact_stages=(
+            "Shoppers behind validating resolvers see the store "
+            "as down: SERVFAIL from their ISP's resolver while "
+            "the site loads fine for everyone else",
+            "Support queue fills with contradictory reports: "
+            "half the customers insist the site is down and the "
+            "other half insist it is fine",
+            "Revenue draining from the validating slice: the "
+            "customers who cannot resolve never reach checkout, "
+            "and the split makes the outage look smaller than "
+            "it is",
+        ),
+    ),
 }
 
 

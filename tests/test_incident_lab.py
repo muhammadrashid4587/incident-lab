@@ -13554,6 +13554,229 @@ class TestDependencyReleaseBreakageScenario(unittest.TestCase):
         self.assertIn("74/100", out)
 
 
+class TestDnssecSignatureExpiryScenario(unittest.TestCase):
+    """dnssec-signature-expiry: the zone signer stopped
+    re-signing the storefront zone after a key rotation left it
+    pointing at a retired key, so the RRSIG validity windows
+    lapsed and DNSSEC-validating resolvers return SERVFAIL for
+    the storefront while non-validating resolvers answer fine
+    and the site itself is healthy — some customers see the
+    store as down and others load it normally, split by which
+    resolver their ISP runs.
+
+    Distinct from dns-outage (DNS returns SERVFAIL for every
+    domain and nothing resolves anywhere), from
+    dns-stale-record-migration (lookups return a valid record
+    that points at a dead origin; here the record is right and
+    current, the signatures proving it are what expired) and
+    from cert-expiry (TLS fails after the name resolves; here
+    the name never resolves for validating resolvers, so TLS is
+    never reached).
+
+    The primary acks on time in 4m, mitigates in 34m and scores
+    89, burning 88.0% of the monthly error budget. Confirming
+    a lookup through a validating resolver succeeds in every
+    region costs 31m — 6m in us-east, 10m in us-west and 15m
+    in eu-west, where the big ISP resolvers hold the expired
+    signatures longest before they accept the fresh ones — so
+    mitigation lands at 69m and the score drops to 73, 11
+    points below the 84 the 3m-default costs scored, and the
+    burn reaches 159.7%.
+    """
+
+    def test_dnssec_signature_expiry_scenario(self):
+        scenario = get("dnssec-signature-expiry")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "storefront-dns")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 10,
+                          "eu-west": 15})
+        self.assertEqual(scenario.verify_delay_min_total(), 31)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_89(self):
+        result = simulate(get("dnssec-signature-expiry"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 4m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 38)
+        self.assertEqual(score.time_to_resolve_min, 53)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (4m to ack inside the 5m
+        # grace) - 11 (38m to mitigate past the 15m grace,
+        # halved) = 89.
+        self.assertEqual(score.points, 89)
+        # Downtime 38m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 38)
+        self.assertEqual(score.error_budget_burn_pct, 88.0)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("dnssec-signature-expiry").impact_stages[:1]))
+
+    def test_verified_per_region_scores_73(self):
+        result = simulate(get("dnssec-signature-expiry"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 31)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 10,
+                          "eu-west": 15})
+        # The primary acks at 4m, so the checks land at 10m,
+        # 20m and 35m: the 15m eu-west check is what pushes
+        # mitigation to 69m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(10, "us-east"), (20, "us-west"),
+             (35, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (6m)",
+             "fix confirmed in us-west (10m)",
+             "fix confirmed in eu-west (15m)"])
+        self.assertEqual(score.time_to_mitigate_min, 69)
+        self.assertEqual(score.time_to_resolve_min, 84)
+        # 100 - 0 - 0 - 27 (69m to mitigate past the 15m grace,
+        # halved) = 73 — eleven points below the 84 the
+        # 3m-default costs scored.
+        self.assertEqual(score.points, 73)
+        self.assertEqual(score.downtime_min, 69)
+        self.assertEqual(score.error_budget_burn_pct, 159.7)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 6m, us-west 10m, eu-west 15m, +31m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 6, "us-west": 10, "eu-west": 15})
+
+    def test_default_cost_run_scores_84(self):
+        default = replace(get("dnssec-signature-expiry"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 7m, 10m and
+        # 13m for a 9m total, mitigation at 47m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 47)
+        self.assertEqual(result.score.time_to_resolve_min, 62)
+        self.assertEqual(result.score.points, 84)
+        self.assertEqual(result.score.error_budget_burn_pct, 108.8)
+
+    def test_what_if_turning_verification_on_costs_sixteen_points(self):
+        base = simulate(get("dnssec-signature-expiry"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 73)
+        self.assertEqual(outcome.points_delta, -16)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("dnssec-signature-expiry"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 34\nresolve 15\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("dnssec-signature-expiry"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 73)
+        plain_drill = run_drill(
+            get("dnssec-signature-expiry"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 34\nresolve 15\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("dnssec-signature-expiry"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 89)
+
+    def test_template_round_trips_dnssec_signature_expiry(self):
+        data = scenario_to_dict(
+            get("dnssec-signature-expiry"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 6, "us-west": 10,
+                          "eu-west": 15})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"dnssec-signature-expiry": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["dnssec-signature-expiry"],
+                         get("dnssec-signature-expiry"))
+
+    def test_shift_runs_dnssec_signature_expiry_like_a_run(self):
+        # dnssec-signature-expiry burns 88.0% of the budget and
+        # disk-full another 53.2%, so a shift that schedules it
+        # first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("dnssec-signature-expiry"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [89, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 141.2)
+        # Skipped incidents count as 0 in the shift mean:
+        # (89 + 96 + 0) / 3 = 61.7.
+        self.assertEqual(shift.shift_points, 61.7)
+        verified = simulate_shift(
+            [get("dnssec-signature-expiry")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [73])
+        self.assertEqual(verified.total_burn_pct, 159.7)
+
+    def test_cli_runs_dnssec_signature_expiry(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "dnssec-signature-expiry"]), 0)
+        self.assertIn("89/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "dnssec-signature-expiry",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     31m "
+            "(us-east 6m, us-west 10m, eu-west 15m)", out)
+        self.assertIn("73/100", out)
+
+
 class TestBgpRouteLeakScenario(unittest.TestCase):
     """bgp-route-leak: a peering change announces a more-specific
     prefix for checkout from a small PoP with no checkout
@@ -14738,7 +14961,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.95.0", text)
+        self.assertIn("Generated by incident-lab 0.96.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -14941,7 +15164,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.95.0")
+                         "incident-lab 0.96.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -15602,7 +15825,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.95.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.96.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
