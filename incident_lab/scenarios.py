@@ -3748,6 +3748,96 @@ SCENARIOS = {
             "while the recommendations look plausible",
         ),
     ),
+    "idempotency-key-collision": Scenario(
+        name="idempotency-key-collision",
+        service="payments-idempotency",
+        title="A deploy changes how idempotency keys are generated, so distinct orders share a key and the processor returns the first order's charge for the second",
+        severity="high",
+        description=(
+            "A deploy to the checkout service changed how "
+            "idempotency keys are generated: the key is now "
+            "derived from the shopper and the cart total instead "
+            "of from the order, so two distinct orders from the "
+            "same shopper for the same amount share one key, and "
+            "the payment processor treats the second charge as a "
+            "retry of the first and returns the first order's "
+            "charge instead of charging the second order — so "
+            "the second order ships with no payment taken and "
+            "the first order's receipt is attached to both. This "
+            "is not the rejected amounts of "
+            "dependency-release-breakage, where the payments API "
+            "rejects malformed amounts with loud errors — here "
+            "every request succeeds and the processor returns "
+            "200 for every charge; and it is not the dead "
+            "processor of payment-processor-outage, where "
+            "nothing charges at all — here the processor is up "
+            "and charging, it is charging the wrong order; and "
+            "it is not the duplicate deliveries of "
+            "webhook-retry-dedup-failure, where subscribers "
+            "process the same event twice — here no event is "
+            "duplicated, a second order is never charged at "
+            "all. There is no clean alert, because checkout "
+            "returns 200, the processor returns 200 and no "
+            "error rate moves, so nobody knows orders are "
+            "shipping unpaid until finance reconciles the day's "
+            "shipments against the day's charges and finds "
+            "orders with no matching payment, and a probe shows "
+            "two orders sharing one idempotency key; the team "
+            "has to restore per-order key generation, redeploy, "
+            "and reconcile every shipped-but-unpaid order, "
+            "because restarting the service changes nothing — "
+            "the same key derivation loads again — and waiting "
+            "for the next deploy leaves another day of orders "
+            "shipping without payment. The fix is only real "
+            "once a probe order's charge lands as its own "
+            "charge in every region: the check takes 4m in "
+            "us-east, 8m in us-west and 13m in eu-west, where "
+            "the EU checkout workers hold the cached key "
+            "derivation longest before they pick up the fix."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=36,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # probe order's charge has to land as its own charge
+        # region by region at the price each region's key cache
+        # charges — 4m in us-east, 8m in us-west and 13m in
+        # eu-west, where the EU workers hold the cached key
+        # derivation longest before they pick up the fix. The
+        # total is 25m, 16m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "Check the charges, not the errors: checkout and "
+            "the processor both return 200 — reconcile the "
+            "day's shipped orders against the day's charges and "
+            "look for orders with no matching payment.",
+            "Look at the idempotency keys, not the amounts: the "
+            "amounts are right and the processor is up — two "
+            "distinct orders from one shopper share a key "
+            "because the deploy derives it from shopper and "
+            "total instead of from the order.",
+            "Restore per-order key generation and redeploy, "
+            "then confirm a probe order's charge lands as its "
+            "own charge in every region before declaring the "
+            "incident mitigated; the eu-west workers hold the "
+            "cached key derivation longest.",
+        ),
+        impact_stages=(
+            "Orders ship with no payment taken: the second "
+            "order reuses the first order's charge while "
+            "checkout reports success",
+            "Finance reconciliation finds a growing pile of "
+            "shipped-but-unpaid orders, each one sharing a key "
+            "with an earlier order",
+            "Revenue leaking from every repeat order at the "
+            "same amount while checkout and the processor both "
+            "look healthy",
+        ),
+    ),
 }
 
 

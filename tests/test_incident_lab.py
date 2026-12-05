@@ -49,7 +49,8 @@ from incident_lab.replay import (
     load_result, load_saved, load_shift, load_shift_or_result,
 )
 from incident_lab.scenarios import (
-    Scenario, get, list_scenarios, load_scenario_file, scenario_to_dict,
+    SCENARIOS, Scenario, get, list_scenarios, load_scenario_file,
+    scenario_to_dict,
 )
 from incident_lab.shift import simulate_shift
 from incident_lab.simulator import (
@@ -14216,6 +14217,263 @@ class TestModelServingDriftScenario(unittest.TestCase):
         self.assertIn("70/100", out)
 
 
+class TestIdempotencyKeyCollisionScenario(unittest.TestCase):
+    """idempotency-key-collision: a deploy changes how
+    idempotency keys are generated, so distinct orders from
+    one shopper share a key and the processor returns the
+    first order's charge for the second — the second order
+    ships with no payment taken while checkout and the
+    processor both return 200.
+
+    Distinct from dependency-release-breakage (the payments
+    API rejects malformed amounts with loud errors; here
+    every request succeeds), from payment-processor-outage
+    (the processor is down and nothing charges; here the
+    processor is up and charging the wrong order) and from
+    webhook-retry-dedup-failure (subscribers process the
+    same event twice; here no event is duplicated, a second
+    order is never charged at all).
+
+    The primary acks on time in 4m, mitigates in 36m and scores
+    88, burning 92.6% of the monthly error budget. Confirming
+    a probe order's charge lands as its own charge in every
+    region costs 25m — 4m in us-east, 8m in us-west and 13m
+    in eu-west, where the EU workers hold the cached key
+    derivation longest — so mitigation lands at 65m and the
+    score drops to 75, 8 points below the 83 the 3m-default
+    costs scored, and the burn reaches 150.5%.
+    """
+
+    def test_idempotency_key_collision_scenario(self):
+        scenario = get("idempotency-key-collision")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "payments-idempotency")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 13})
+        self.assertEqual(scenario.verify_delay_min_total(), 25)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_88(self):
+        result = simulate(get("idempotency-key-collision"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 4m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 40)
+        self.assertEqual(score.time_to_resolve_min, 54)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (4m to ack inside the 5m
+        # grace) - 12 (40m to mitigate past the 15m grace,
+        # halved) = 88.
+        self.assertEqual(score.points, 88)
+        # Downtime 40m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 40)
+        self.assertEqual(score.error_budget_burn_pct, 92.6)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("idempotency-key-collision").impact_stages[:1]))
+
+    def test_verified_per_region_scores_75(self):
+        result = simulate(get("idempotency-key-collision"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 25)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 13})
+        # The primary acks at 4m, so the checks land at 8m,
+        # 16m and 29m: the 13m eu-west check is what pushes
+        # mitigation to 65m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(8, "us-east"), (16, "us-west"),
+             (29, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (8m)",
+             "fix confirmed in eu-west (13m)"])
+        self.assertEqual(score.time_to_mitigate_min, 65)
+        self.assertEqual(score.time_to_resolve_min, 79)
+        # 100 - 0 - 0 - 25 (65m to mitigate past the 15m grace,
+        # halved) = 75 — eight points below the 83 the
+        # 3m-default costs scored.
+        self.assertEqual(score.points, 75)
+        self.assertEqual(score.downtime_min, 65)
+        self.assertEqual(score.error_budget_burn_pct, 150.5)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 8m, eu-west 13m, +25m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 8, "eu-west": 13})
+
+    def test_default_cost_run_scores_83(self):
+        default = replace(get("idempotency-key-collision"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 7m, 10m and
+        # 13m for a 9m total, mitigation at 49m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 49)
+        self.assertEqual(result.score.time_to_resolve_min, 63)
+        self.assertEqual(result.score.points, 83)
+        self.assertEqual(result.score.error_budget_burn_pct, 113.4)
+
+    def test_what_if_turning_verification_on_costs_thirteen_points(self):
+        base = simulate(get("idempotency-key-collision"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 75)
+        self.assertEqual(outcome.points_delta, -13)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("idempotency-key-collision"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 36\nresolve 14\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("idempotency-key-collision"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 75)
+        plain_drill = run_drill(
+            get("idempotency-key-collision"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 36\nresolve 14\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("idempotency-key-collision"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 88)
+
+    def test_template_round_trips_idempotency_key_collision(self):
+        data = scenario_to_dict(
+            get("idempotency-key-collision"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 13})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"idempotency-key-collision": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["idempotency-key-collision"],
+                         get("idempotency-key-collision"))
+
+    def test_shift_runs_idempotency_key_collision_like_a_run(self):
+        # idempotency-key-collision burns 92.6% of the budget and
+        # disk-full another 53.2%, so a shift that schedules it
+        # first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("idempotency-key-collision"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [88, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 145.8)
+        # Skipped incidents count as 0 in the shift mean:
+        # (88 + 96 + 0) / 3 = 61.3.
+        self.assertEqual(shift.shift_points, 61.3)
+        verified = simulate_shift(
+            [get("idempotency-key-collision")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [75])
+        self.assertEqual(verified.total_burn_pct, 150.5)
+
+    def test_cli_runs_idempotency_key_collision(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "idempotency-key-collision"]), 0)
+        self.assertIn("88/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "idempotency-key-collision",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     25m "
+            "(us-east 4m, us-west 8m, eu-west 13m)", out)
+        self.assertIn("75/100", out)
+
+
+class TestReadmeScenariosTable(unittest.TestCase):
+    """The README scenarios table is the library's index: every
+    registered scenario must have a row, and each row's service,
+    severity and SLO must match the scenario definition, so the
+    table cannot drift behind the registry the way it did for
+    scenarios #54-#56, which shipped in 0.96.0-0.98.0 without
+    table rows until 0.99.0 backfilled them.
+    """
+
+    def test_table_matches_registered_scenarios(self):
+        readme = os.path.join(os.path.dirname(__file__),
+                              "..", "README.md")
+        with open(readme, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("## Scenarios")
+        end = lines.index("## Escalation policy", start)
+        rows = {}
+        for line in lines[start:end]:
+            if not line.startswith("| "):
+                continue
+            cells = [cell.strip() for cell in
+                     line.strip().strip("|").split("|")]
+            if cells[0] in ("name", "----"):
+                continue
+            self.assertEqual(len(cells), 5, line)
+            rows[cells[0]] = cells
+        self.assertEqual(set(rows), set(SCENARIOS),
+                         "README scenarios table rows differ "
+                         "from the registered scenarios")
+        for name, cells in rows.items():
+            scenario = SCENARIOS[name]
+            self.assertEqual(cells[1], scenario.service, name)
+            self.assertEqual(cells[2], scenario.severity, name)
+            self.assertEqual(cells[3],
+                             f"{scenario.slo_percent:g}%", name)
+
+
 class TestBgpRouteLeakScenario(unittest.TestCase):
     """bgp-route-leak: a peering change announces a more-specific
     prefix for checkout from a small PoP with no checkout
@@ -15400,7 +15658,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.98.0", text)
+        self.assertIn("Generated by incident-lab 0.99.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -15603,7 +15861,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.98.0")
+                         "incident-lab 0.99.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -16264,7 +16522,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.98.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.99.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
