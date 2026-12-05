@@ -13995,6 +13995,227 @@ class TestDbLockContentionScenario(unittest.TestCase):
         self.assertIn("74/100", out)
 
 
+class TestModelServingDriftScenario(unittest.TestCase):
+    """model-serving-drift: a retrained recommendations model
+    ships with a training/serving skew, so it serves plausible
+    but irrelevant recommendations while every health check
+    stays green — no errors, no latency change, just conversion
+    quietly sliding while the service looks healthy.
+
+    Distinct from memory-leak (same service, but the pods
+    OOM-kill until nothing answers; here the pods are healthy
+    and answering fast, only the output is wrong), from
+    deploy-regression (a code change spikes the error rate;
+    here no code changed, a model artifact changed, and there
+    are no errors at all) and from search-index-corruption
+    (the index data is broken and queries return stale or
+    missing results; here the catalog data is fine, the
+    ranking model is what scores the recommendations wrong).
+
+    The primary acks on time in 4m, mitigates in 38m and scores
+    87, burning 97.2% of the monthly error budget. Confirming
+    a probe shopper gets relevant recommendations in every
+    region costs 33m — 6m in us-east, 11m in us-west and 16m
+    in eu-west, where the model artifact propagates slowest
+    before a relevance check means anything — so mitigation
+    lands at 75m and the score drops to 70, 12 points below
+    the 82 the 3m-default costs scored, and the burn reaches
+    173.6%.
+    """
+
+    def test_model_serving_drift_scenario(self):
+        scenario = get("model-serving-drift")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "recommendations-api")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 11,
+                          "eu-west": 16})
+        self.assertEqual(scenario.verify_delay_min_total(), 33)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_87(self):
+        result = simulate(get("model-serving-drift"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 4m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 42)
+        self.assertEqual(score.time_to_resolve_min, 58)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (4m to ack inside the 5m
+        # grace) - 13 (42m to mitigate past the 15m grace,
+        # halved) = 87.
+        self.assertEqual(score.points, 87)
+        # Downtime 42m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 42)
+        self.assertEqual(score.error_budget_burn_pct, 97.2)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("model-serving-drift").impact_stages[:1]))
+
+    def test_verified_per_region_scores_70(self):
+        result = simulate(get("model-serving-drift"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 33)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 11,
+                          "eu-west": 16})
+        # The primary acks at 4m, so the checks land at 10m,
+        # 21m and 37m: the 16m eu-west check is what pushes
+        # mitigation to 75m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(10, "us-east"), (21, "us-west"),
+             (37, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (6m)",
+             "fix confirmed in us-west (11m)",
+             "fix confirmed in eu-west (16m)"])
+        self.assertEqual(score.time_to_mitigate_min, 75)
+        self.assertEqual(score.time_to_resolve_min, 91)
+        # 100 - 0 - 0 - 30 (75m to mitigate past the 15m grace,
+        # halved) = 70 — twelve points below the 82 the
+        # 3m-default costs scored.
+        self.assertEqual(score.points, 70)
+        self.assertEqual(score.downtime_min, 75)
+        self.assertEqual(score.error_budget_burn_pct, 173.6)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 6m, us-west 11m, eu-west 16m, +33m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 6, "us-west": 11, "eu-west": 16})
+
+    def test_default_cost_run_scores_82(self):
+        default = replace(get("model-serving-drift"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 7m, 10m and
+        # 13m for a 9m total, mitigation at 51m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 51)
+        self.assertEqual(result.score.time_to_resolve_min, 67)
+        self.assertEqual(result.score.points, 82)
+        self.assertEqual(result.score.error_budget_burn_pct, 118.1)
+
+    def test_what_if_turning_verification_on_costs_seventeen_points(self):
+        base = simulate(get("model-serving-drift"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 70)
+        self.assertEqual(outcome.points_delta, -17)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("model-serving-drift"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 38\nresolve 16\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("model-serving-drift"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 70)
+        plain_drill = run_drill(
+            get("model-serving-drift"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 38\nresolve 16\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("model-serving-drift"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 87)
+
+    def test_template_round_trips_model_serving_drift(self):
+        data = scenario_to_dict(
+            get("model-serving-drift"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 6, "us-west": 11,
+                          "eu-west": 16})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"model-serving-drift": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["model-serving-drift"],
+                         get("model-serving-drift"))
+
+    def test_shift_runs_model_serving_drift_like_a_run(self):
+        # model-serving-drift burns 97.2% of the budget and
+        # disk-full another 53.2%, so a shift that schedules it
+        # first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("model-serving-drift"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [87, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 150.5)
+        # Skipped incidents count as 0 in the shift mean:
+        # (87 + 96 + 0) / 3 = 61.0.
+        self.assertEqual(shift.shift_points, 61.0)
+        verified = simulate_shift(
+            [get("model-serving-drift")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [70])
+        self.assertEqual(verified.total_burn_pct, 173.6)
+
+    def test_cli_runs_model_serving_drift(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "model-serving-drift"]), 0)
+        self.assertIn("87/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "model-serving-drift",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     33m "
+            "(us-east 6m, us-west 11m, eu-west 16m)", out)
+        self.assertIn("70/100", out)
+
+
 class TestBgpRouteLeakScenario(unittest.TestCase):
     """bgp-route-leak: a peering change announces a more-specific
     prefix for checkout from a small PoP with no checkout
@@ -15179,7 +15400,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.97.0", text)
+        self.assertIn("Generated by incident-lab 0.98.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -15382,7 +15603,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.97.0")
+                         "incident-lab 0.98.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -16043,7 +16264,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.97.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.98.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

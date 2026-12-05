@@ -3654,6 +3654,100 @@ SCENARIOS = {
             "clears and the queue drains",
         ),
     ),
+    "model-serving-drift": Scenario(
+        name="model-serving-drift",
+        service="recommendations-api",
+        title="A retrained recommendations model ships with a training/serving skew, so it serves plausible but irrelevant recommendations while every health check stays green",
+        severity="high",
+        description=(
+            "The weekly retrain of the recommendations model "
+            "shipped with a training/serving skew: a feature "
+            "that was normalised one way in training is "
+            "normalised another way in serving, so the model "
+            "scores every shopper wrong and serves "
+            "recommendations that look plausible — real "
+            "products, real prices, no errors — but are "
+            "irrelevant to the shopper, and click-through and "
+            "conversion quietly slide while the service stays "
+            "up, fast and green on every dashboard. This is "
+            "not the memory leak of memory-leak, which runs "
+            "on the same service but OOM-kills the pods until "
+            "nothing answers — here the pods are healthy and "
+            "answering fast, only the output is wrong; and it "
+            "is not the code regression of deploy-regression, "
+            "where a deploy we shipped spikes the error rate — "
+            "here no code changed, a model artifact changed, "
+            "and there are no errors at all, only silently "
+            "wrong output; and it is not the corrupted data "
+            "of search-index-corruption, where the index "
+            "itself is broken and queries return stale or "
+            "missing results — here the catalog data is fine "
+            "and every recommendation is a real product, the "
+            "ranking model is what scores them wrong. There "
+            "is no clean alert, because latency, error rate "
+            "and pod health are all normal and the model "
+            "serves 200s for every request, so nobody knows "
+            "the recommendations went bad until merchandising "
+            "notices conversion drifting down for days and a "
+            "sample of served recommendations shows running "
+            "shoes offered to a shopper buying a crib; the "
+            "team has to roll the model back to the previous "
+            "version and re-validate the feature pipeline, "
+            "because restarting the service changes nothing — "
+            "the same skewed model loads again — and waiting "
+            "for the next weekly retrain leaves another week "
+            "of shoppers seeing recommendations that do not "
+            "convert. The fix is only real once a probe "
+            "shopper gets relevant recommendations in every "
+            "region: the check takes 6m in us-east, 11m in "
+            "us-west and 16m in eu-west, where the model "
+            "artifact propagates slowest and the probe has to "
+            "wait for the rolled-back version to land before "
+            "a relevance check means anything."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=38,
+        resolve_delay_min=16,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # probe shopper has to get relevant recommendations
+        # region by region at the price each region's model
+        # rollout charges — 6m in us-east, 11m in us-west and
+        # 16m in eu-west, where the model artifact propagates
+        # slowest before a relevance check means anything. The
+        # total is 33m, 24m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 11, "eu-west": 16,
+        },
+        hints=(
+            "Check relevance, not health: latency, error rate "
+            "and pod health are all normal — sample the "
+            "recommendations actually being served and ask "
+            "whether they match the shopper, because a model "
+            "can serve 200s and still be wrong.",
+            "Look at the model, not the code: nothing was "
+            "deployed and no service is down — the weekly "
+            "retrain shipped a model with a training/serving "
+            "skew, so compare the feature pipeline in serving "
+            "against the one in training.",
+            "Roll the model back to the previous version and "
+            "re-validate the feature pipeline, then confirm a "
+            "probe shopper gets relevant recommendations in "
+            "every region before declaring the incident "
+            "mitigated; the eu-west model artifact propagates "
+            "slowest.",
+        ),
+        impact_stages=(
+            "Recommendations go irrelevant while the service "
+            "stays green: click-through slides and nobody "
+            "knows why",
+            "Conversion drifts down for days while every "
+            "dashboard reports the service healthy",
+            "Revenue quietly leaking from every product page "
+            "while the recommendations look plausible",
+        ),
+    ),
 }
 
 
