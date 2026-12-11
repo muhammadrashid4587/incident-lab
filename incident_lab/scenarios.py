@@ -4585,6 +4585,126 @@ SCENARIOS = {
             "the team ships an emergency v3 migration",
         ),
     ),
+    "oauth-refresh-token-reuse-detection": Scenario(
+        name="oauth-refresh-token-reuse-detection",
+        service="identity-oauth",
+        title="Strict refresh-token reuse detection with zero leeway revokes whole token families when clients race a refresh, logging users out while login stays healthy",
+        severity="high",
+        description=(
+            "A security rollout turns on strict OAuth "
+            "refresh-token rotation with reuse detection "
+            "and zero leeway: every refresh mints a "
+            "successor and retires its predecessor, and "
+            "presenting a retired token again is treated "
+            "as theft, revoking the entire token family. "
+            "But real clients race refreshes all the "
+            "time — the mobile app and its widget, two "
+            "browser tabs, a retry after a dropped "
+            "response — so the second caller presents "
+            "the predecessor milliseconds after the first "
+            "rotated it, and the server revokes the "
+            "family including the successor it just "
+            "issued; access tokens keep working until "
+            "they expire, then refresh fails with "
+            "invalid_grant and the user is logged out. "
+            "This is not sso-outage, where the identity "
+            "provider itself is down and nobody can log "
+            "in — here fresh login works fine and only "
+            "existing families are being revoked; it is "
+            "not session-store-outage, where the store "
+            "cannot validate sessions at all — here the "
+            "store is healthy and deliberately revoking "
+            "exactly as configured; and it is not "
+            "key-rotation, where tokens fail signature "
+            "verification after a key is retired — here "
+            "every token is validly signed and the "
+            "family state, not the cryptography, is "
+            "what kills the session. There is no clean "
+            "alert, because invalid_grant looks like the "
+            "security control working and the reuse "
+            "alerts are first triaged as an attack, "
+            "until someone notices the replays arrive "
+            "milliseconds after rotation from the same "
+            "device, IP and user agent as the legitimate "
+            "refresh. The team must not simply disable "
+            "reuse detection — that reopens the stolen-"
+            "token hole it was built to close — but add "
+            "a short predecessor grace window in which "
+            "replaying the just-retired token returns "
+            "the same successor idempotently, ship "
+            "single-flight refresh in the clients so "
+            "they stop racing, and audit the revoked "
+            "families for the minority whose replay came "
+            "from a different network or device, which "
+            "still look like real theft and need forced "
+            "re-authentication; families already revoked "
+            "cannot be un-revoked, so those users have "
+            "to log in again. The primary acks in 3m, on "
+            "time against the standard policy's 5m "
+            "window, then ships the grace window while "
+            "the impact grows from reuse alerts spiking "
+            "to access tokens expiring into failed "
+            "refreshes to a mass logout support cannot "
+            "explain as an outage. The fix is only real "
+            "once a test account proves both halves in "
+            "every region: two concurrent refreshes of "
+            "one token return the same successor without "
+            "revoking the family, and replaying the "
+            "predecessor after the grace window still "
+            "revokes it — the check takes 3m in us-east, "
+            "7m in us-west and 11m in eu-west, where "
+            "revocation has to propagate across the "
+            "data-residency shards before the post-grace "
+            "replay proves the control still bites."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a test account has to race two refreshes, confirm
+        # both return the same successor with the family
+        # intact, then replay the predecessor after the grace
+        # window and confirm the family is revoked — 3m in
+        # us-east, 7m in us-west and 11m in eu-west, where
+        # revocation propagates across data-residency shards
+        # slowest. The total is 21m, 12m more than the 3m
+        # default.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            "Correlate before you call it an attack: "
+            "replays arriving milliseconds after "
+            "rotation from the same device, IP and user "
+            "agent are clients racing a refresh, not a "
+            "thief — fresh login working while existing "
+            "sessions die is the tell.",
+            "Do not disable reuse detection to stop the "
+            "logouts; that reopens the stolen-token "
+            "hole. Add a short predecessor grace window "
+            "that returns the same successor "
+            "idempotently, and single-flight the client "
+            "refresh so app and widget stop racing.",
+            "Audit the revoked families: replays from a "
+            "different network or device still look "
+            "like real theft and need forced "
+            "re-authentication, and already-revoked "
+            "families cannot be un-revoked — then prove "
+            "both halves per region, race tolerated and "
+            "post-grace replay still revoking; eu-west "
+            "revocation propagates slowest.",
+        ),
+        impact_stages=(
+            "Reuse alerts spike: strict detection with "
+            "zero leeway treats raced refreshes as theft",
+            "Access tokens expire into invalid_grant: "
+            "revoked families cannot refresh",
+            "Mass logout while login stays healthy, and "
+            "support cannot call it an outage",
+        ),
+    ),
 }
 
 

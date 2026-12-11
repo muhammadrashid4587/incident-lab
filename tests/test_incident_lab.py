@@ -16224,6 +16224,237 @@ class TestThirdPartyApiVersionSunsetScenario(unittest.TestCase):
         self.assertIn("75/100", out)
 
 
+
+class TestOauthRefreshTokenReuseDetectionScenario(unittest.TestCase):
+    """oauth-refresh-token-reuse-detection: strict reuse
+    detection with zero leeway revokes whole token families
+    when clients race a refresh, logging users out while
+    login stays healthy.
+
+    Distinct from sso-outage (the IdP is down and nobody
+    can log in; here fresh login works and only existing
+    families are revoked), from session-store-outage (the
+    store cannot validate sessions; here it is healthy and
+    revoking as configured) and from key-rotation (tokens
+    fail signature verification; here every token is
+    validly signed and family state kills the session).
+
+    The primary acks on time in 3m, mitigates in 26m and
+    scores 93, burning 67.1% of the monthly error budget.
+    Confirming both halves — a raced refresh returns the
+    same successor without revoking, and a post-grace
+    replay still revokes — in every region costs 21m:
+    3m in us-east, 7m in us-west and 11m in eu-west, where
+    revocation propagates across data-residency shards
+    slowest — so mitigation lands at 50m and the score
+    drops to 83, 6 points below the 89 the 3m-default
+    costs scored, and the burn reaches 115.7%.
+    """
+
+    def test_oauth_refresh_token_reuse_detection_scenario(self):
+        scenario = get("oauth-refresh-token-reuse-detection")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "identity-oauth")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 3, "us-west": 7,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 21)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_93(self):
+        result = simulate(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 3m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 29)
+        self.assertEqual(score.time_to_resolve_min, 41)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (3m to ack inside the
+        # 5m grace) - 7 (29m to mitigate past the 15m grace,
+        # halved) = 93.
+        self.assertEqual(score.points, 93)
+        # Downtime 29m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 29)
+        self.assertEqual(score.error_budget_burn_pct, 67.1)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("oauth-refresh-token-reuse-detection")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_83(self):
+        result = simulate(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY, purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 21)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 3, "us-west": 7,
+                          "eu-west": 11})
+        # The primary acks at 3m, so the checks land at 6m,
+        # 13m and 24m: the 11m eu-west check is what pushes
+        # mitigation to 50m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(6, "us-east"), (13, "us-west"),
+             (24, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (3m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (11m)"])
+        self.assertEqual(score.time_to_mitigate_min, 50)
+        self.assertEqual(score.time_to_resolve_min, 62)
+        # 100 - 0 - 0 - 17 (50m to mitigate past the 15m
+        # grace, halved) = 83 — six points below the 89 the
+        # 3m-default costs scored.
+        self.assertEqual(score.points, 83)
+        self.assertEqual(score.downtime_min, 50)
+        self.assertEqual(score.error_budget_burn_pct, 115.7)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 3m, us-west 7m, eu-west 11m, +21m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 3, "us-west": 7, "eu-west": 11})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(
+            get("oauth-refresh-token-reuse-detection"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 6m, 9m
+        # and 12m for a 9m total, mitigation at 38m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 38)
+        self.assertEqual(result.score.time_to_resolve_min, 50)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 88.0)
+
+    def test_what_if_turning_verification_on_costs_ten_points(self):
+        base = simulate(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 83)
+        self.assertEqual(outcome.points_delta, -10)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 26\nresolve 12\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY, purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 83)
+        plain_drill = run_drill(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 26\nresolve 12\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("oauth-refresh-token-reuse-detection"),
+            DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 93)
+
+    def test_template_round_trips_oauth_refresh_token_reuse(self):
+        data = scenario_to_dict(
+            get("oauth-refresh-token-reuse-detection"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 3, "us-west": 7,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {
+                    "oauth-refresh-token-reuse-detection": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(
+            loaded["oauth-refresh-token-reuse-detection"],
+            get("oauth-refresh-token-reuse-detection"))
+
+    def test_shift_runs_oauth_refresh_token_reuse_like_a_run(self):
+        # oauth-refresh-token-reuse-detection burns 67.1% of
+        # the budget and disk-full another 53.3%, so a shift
+        # that schedules it first runs disk-full too and
+        # skips latency-spike.
+        shift = simulate_shift(
+            [get("oauth-refresh-token-reuse-detection"),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [93, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 120.4)
+        # Skipped incidents count as 0 in the shift mean:
+        # (93 + 96 + 0) / 3 = 63.0.
+        self.assertEqual(shift.shift_points, 63.0)
+        verified = simulate_shift(
+            [get("oauth-refresh-token-reuse-detection")],
+            DEFAULT_POLICY, slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [83])
+        self.assertEqual(verified.total_burn_pct, 115.7)
+
+    def test_cli_runs_oauth_refresh_token_reuse_detection(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run",
+                      "oauth-refresh-token-reuse-detection"]), 0)
+        self.assertIn("93/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "oauth-refresh-token-reuse-detection",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     21m "
+            "(us-east 3m, us-west 7m, eu-west 11m)", out)
+        self.assertIn("83/100", out)
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -17445,7 +17676,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.107.0", text)
+        self.assertIn("Generated by incident-lab 0.108.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -17648,7 +17879,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.107.0")
+                         "incident-lab 0.108.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -18309,7 +18540,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.107.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.108.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
