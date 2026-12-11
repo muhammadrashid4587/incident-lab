@@ -5764,6 +5764,125 @@ SCENARIOS = {
             "the bad answer alive",
         ),
     ),
+    "tls-session-ticket-key-staleness": Scenario(
+        name="tls-session-ticket-key-staleness",
+        service="checkout-edge-tls",
+        title="TLS session ticket key rotation silently failed ninety days ago, so every checkout edge node still encrypts resumption tickets with one stale shared key that a retired node's image may have exposed, while certificates and handshakes stay healthy",
+        severity="high",
+        description=(
+            "The job that rotates the checkout edge fleet's TLS "
+            "session ticket encryption key (STEK) has silently "
+            "failed since a config migration ninety days ago, so "
+            "every edge node in every region still encrypts "
+            "session tickets with the same long-lived key, and a "
+            "disk image from a retired edge node turning up in a "
+            "broadly readable backup bucket means that key can no "
+            "longer be assumed secret. Nothing looks broken: the "
+            "leaf certificate is valid, full handshakes succeed, "
+            "and session resumption works seamlessly — that is "
+            "the problem, because anyone holding the stale key "
+            "can decrypt captured tickets, recover the resumption "
+            "secrets inside them and decrypt recorded resumed "
+            "sessions, so resumption has quietly lost forward "
+            "secrecy for ninety days of traffic. This is not "
+            "cert-expiry, where the leaf certificate lapses and "
+            "handshakes fail loudly for everyone — here the "
+            "certificate is fine and no handshake fails; it is "
+            "not key-rotation, where a KMS key is retired before "
+            "it propagates and saved-card decryption breaks — "
+            "here the failure is the exact opposite, the old key "
+            "was never retired and nothing broke; it is not "
+            "mtls-ca-bundle-lag, where a stale CA bundle makes "
+            "service-to-service handshakes fail — here a stale "
+            "ticket-encryption key on the public edge makes "
+            "handshakes succeed too well; and it is not "
+            "session-store-outage, where users are logged out en "
+            "masse — here sessions resume without a hiccup, which "
+            "is precisely what has to stop until the key is "
+            "replaced. The team must not simply restart or "
+            "redeploy the edge fleet, because every node reloads "
+            "the same stale key, nor rotate the leaf certificate "
+            "and declare victory, because tickets are encrypted "
+            "with the STEK, not the certificate, nor leave the "
+            "old key in the decrypt set for a graceful overlap "
+            "once it may have been exposed; instead generate a "
+            "fresh STEK, distribute it as the only current key, "
+            "remove the stale key from every node's decrypt set "
+            "so all outstanding tickets are invalidated and "
+            "clients fall back to full handshakes, purge the old "
+            "key from images, backups and config, audit who could "
+            "read the retired image, restore frequent automatic "
+            "rotation with short-lived overlapping keys and a "
+            "short ticket lifetime, and alert on key age and on "
+            "any node still reporting an old key id. The primary "
+            "acks in 3m, on time against the standard policy's 5m "
+            "window, then rotates and invalidates while the "
+            "impact grows from an audit finding a ninety-day-old "
+            "shared key to a possibly exposed key that can "
+            "decrypt recorded resumed sessions to a forced "
+            "full-handshake surge as every outstanding ticket is "
+            "rejected at once. The fix is only real once a probe "
+            "in every region proves both halves — a ticket issued "
+            "under the stale key is rejected and falls back to a "
+            "full handshake, a fresh ticket resumes on a "
+            "different node, and no node still reports the old "
+            "key id — the check takes 4m in us-east, 8m in "
+            "us-west and 13m in eu-west, where the edge fleet is "
+            "largest and the retired image's backups have to be "
+            "swept from the most buckets."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show a ticket issued under the stale
+        # key is rejected and falls back to a full handshake,
+        # a fresh ticket resumes on a different node, and no
+        # node still reports the old key id — 4m in us-east,
+        # 8m in us-west and 13m in eu-west, where the edge
+        # fleet is largest and the retired image's backups
+        # span the most buckets. The total is 25m, 16m more
+        # than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+
+            "If resumption works perfectly but the session ticket "
+            "key id has not changed in weeks and a retired node's "
+            "image may have exposed it, suspect STEK staleness, "
+            "not a certificate problem: check key age, key id per "
+            "node and when rotation last succeeded.",
+            "Do not just restart the fleet or rotate the leaf "
+            "certificate — nodes reload the same stale STEK and "
+            "tickets are encrypted with it, not the cert; "
+            "generate a fresh key and remove the old one from "
+            "every decrypt set so outstanding tickets die, even "
+            "though clients fall back to full handshakes.",
+            "Purge the old key from images, backups and config, "
+            "audit access to the retired image, restore frequent "
+            "rotation with short ticket lifetimes and key-age "
+            "alerts, then prove it per region — old tickets "
+            "rejected, fresh tickets resume cross-node, no node "
+            "reports the old key id; eu-west is slowest.",
+        ),
+        impact_stages=(
+
+            "An audit finds every checkout edge node still "
+            "encrypting TLS session tickets with the same "
+            "ninety-day-old key, while certificates and "
+            "handshakes stay healthy",
+            "A retired edge node's disk image in a broadly "
+            "readable backup bucket means the stale key may be "
+            "exposed, so captured tickets could be decrypted and "
+            "recorded resumed sessions read",
+            "Invalidating the stale key rejects every outstanding "
+            "ticket at once, and clients fall back to full "
+            "handshakes in a surge the edge fleet has to absorb",
+        ),
+    ),
 }
 
 
