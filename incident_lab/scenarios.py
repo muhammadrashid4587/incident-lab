@@ -5280,6 +5280,159 @@ SCENARIOS = {
             "even as arrivals are shed",
         ),
     ),
+    "file-descriptor-exhaustion": Scenario(
+        name="file-descriptor-exhaustion",
+        service="checkout-api",
+        title="A leaked socket on checkout-api's error path exhausts its file-descriptor limit, so accept() and every new file or connection fail with EMFILE while CPU, memory and disk stay healthy",
+        severity="high",
+        description=(
+            "A deploy adds a per-checkout audit "
+            "export that opens a fresh upstream "
+            "socket for every order and only closes "
+            "it on the success path; when the audit "
+            "endpoint returns an error or times "
+            "out, the exception path returns "
+            "without closing, so each failed export "
+            "leaks one descriptor into CLOSE_WAIT. "
+            "Over hours the process walks up to its "
+            "RLIMIT_NOFILE of 1024 and then every "
+            "operation that needs a descriptor "
+            "fails at once with EMFILE, 'Too many "
+            "open files': accept() cannot take new "
+            "connections, new database and cache "
+            "connections cannot open, DNS lookups "
+            "and log writes fail, and health "
+            "checks that open a fresh connection "
+            "flap — while CPU and memory are low, "
+            "the disk and its inodes are mostly "
+            "free, established connections keep "
+            "working and other processes on the "
+            "same host are unaffected, so host "
+            "dashboards stay green and only the "
+            "process's open-descriptor count, "
+            "climbing toward the limit in "
+            "/proc/<pid>/fd and lsof, tells the "
+            "story. This is not "
+            "thread-pool-starvation, where worker "
+            "threads pin blocked on a slow "
+            "dependency and requests queue behind "
+            "them — here threads are idle and free "
+            "but cannot accept or open anything; "
+            "it is not connection-pool-exhaustion, "
+            "where threads wait for one of a "
+            "bounded set of pooled database "
+            "connections while the process can "
+            "still open files and sockets — here "
+            "the database pool has idle "
+            "connections and the scarce resource "
+            "is the process-wide descriptor table "
+            "itself, so even a log file cannot "
+            "open; and it is not "
+            "inode-exhaustion, where the "
+            "filesystem runs out of inodes and "
+            "every process on the host fails to "
+            "create files with ENOSPC — here "
+            "inodes and bytes are plentiful, other "
+            "processes create files fine, and only "
+            "this process has hit its own "
+            "per-process limit. The team must not "
+            "simply raise RLIMIT_NOFILE and move "
+            "on, because a leak refills any limit "
+            "and the bigger table only buys a "
+            "later, larger outage, nor restart "
+            "the whole fleet at once and drop "
+            "every established connection; "
+            "instead roll the fleet one instance "
+            "at a time to recycle descriptors, "
+            "close the socket on every path with "
+            "a context manager or finally block, "
+            "reuse a pooled connection with "
+            "timeouts instead of opening one per "
+            "order, and alert on open descriptors "
+            "as a percentage of the limit and on "
+            "CLOSE_WAIT count, not just CPU, "
+            "memory and disk. The primary acks in "
+            "4m, on time against the standard "
+            "policy's 5m window, then rolls the "
+            "fleet while the impact grows from "
+            "audit exports failing and descriptors "
+            "leaking to accept() failing with "
+            "EMFILE to health checks flapping and "
+            "the load balancer draining instances "
+            "that then leak again on return. The "
+            "fix is only real once a probe in "
+            "every region proves both halves — a "
+            "canary checkout completes, a forced "
+            "audit-endpoint error is driven "
+            "repeatedly and the process's open-"
+            "descriptor and CLOSE_WAIT counts "
+            "return to baseline instead of "
+            "climbing, and a fresh connection and "
+            "a new log file both open with no "
+            "EMFILE — the check takes 4m in "
+            "us-east, 7m in us-west and 12m in "
+            "eu-west, where the audit endpoint "
+            "errors most and the leaked-socket "
+            "backlog is largest."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=22,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to complete a canary checkout, drive the
+        # audit endpoint's error path repeatedly and watch the
+        # open-descriptor and CLOSE_WAIT counts return to
+        # baseline, and open a fresh connection and log file
+        # with no EMFILE — 4m in us-east, 7m in us-west and
+        # 12m in eu-west, where the audit endpoint errors most
+        # and the leaked-socket backlog is largest. The total
+        # is 23m, 14m more than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If accept() and file opens fail with "
+            "EMFILE at low CPU and memory while "
+            "other processes are fine, check the "
+            "process, not the host: count "
+            "/proc/<pid>/fd against RLIMIT_NOFILE "
+            "and look in lsof for sockets stuck "
+            "in CLOSE_WAIT.",
+            "Do not just raise the descriptor "
+            "limit — a leak refills any limit; "
+            "roll instances one at a time to "
+            "recycle descriptors, then close on "
+            "every path, especially the error "
+            "and timeout paths.",
+            "Reuse a pooled connection with "
+            "timeouts, alert on descriptors as a "
+            "percentage of the limit and on "
+            "CLOSE_WAIT, then prove it per region "
+            "by forcing the error path repeatedly "
+            "— counts return to baseline and new "
+            "connections and files open; eu-west "
+            "is slowest.",
+        ),
+        impact_stages=(
+            "Audit exports error and leak one "
+            "socket each into CLOSE_WAIT, so "
+            "checkout-api's open-descriptor count "
+            "climbs steadily toward its limit "
+            "while host dashboards stay green",
+            "The process hits RLIMIT_NOFILE and "
+            "accept(), new database connections, "
+            "DNS lookups and log writes all fail "
+            "with EMFILE while established "
+            "connections keep working",
+            "Health checks that open fresh "
+            "connections flap, the load balancer "
+            "drains instances, and returned "
+            "instances leak again until the "
+            "error path is fixed",
+        ),
+    ),
 }
 
 
