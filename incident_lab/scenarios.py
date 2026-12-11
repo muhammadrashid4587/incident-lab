@@ -4190,6 +4190,98 @@ SCENARIOS = {
             "shows the service healthy",
         ),
     ),
+    "webhook-signature-failure": Scenario(
+        name="webhook-signature-failure",
+        service="payments-webhooks",
+        title="The payments provider rotates its webhook signing secret, so every inbound payment webhook fails verification and paid orders never confirm",
+        severity="high",
+        description=(
+            "The payments provider rotates its webhook signing "
+            "secret and publishes the new one, but the checkout "
+            "service's verifier still holds the cached old "
+            "secret, so every inbound payment webhook fails "
+            "its HMAC signature check and is dropped — the "
+            "payments go through at the processor, but the "
+            "orders never move to confirmed, because the "
+            "confirmation never lands. This is not the "
+            "provider outage of webhook-outage, where the "
+            "provider is down and deliveries fail and queue — "
+            "here the provider is up and delivering every "
+            "webhook on time, it is our side that rejects "
+            "them; and it is not the key retirement of "
+            "key-rotation, where a KMS key retires before it "
+            "propagates and saved-card decryption breaks — "
+            "here nothing is encrypted or decrypted, the HMAC "
+            "is computed over a secret that no longer "
+            "matches; and it is not the shared key of "
+            "idempotency-key-collision, where two distinct "
+            "orders share one idempotency key and the "
+            "processor returns the first order's charge for "
+            "the second — here every charge is its own "
+            "charge, the payment is fine, only the "
+            "confirmation webhook is dropped. There is no "
+            "clean alert, because the handler logs the "
+            "mismatch as a warning and returns 200 so the "
+            "provider never retries, the provider reports "
+            "every delivery successful, and checkout keeps "
+            "returning 200, so nobody knows the "
+            "confirmations stopped landing until support "
+            "tickets pile up from shoppers whose payments "
+            "went through but whose orders never confirmed "
+            "and a look at the verifier logs shows every "
+            "inbound webhook failing its signature check "
+            "since the rotation; the team has to publish the "
+            "provider's new signing secret and restart the "
+            "verifier, because restarting the service changes "
+            "nothing — the same cached old secret loads again "
+            "— and waiting for the next rotation leaves "
+            "another day of paid orders with no "
+            "confirmations. The fix is only real once a test "
+            "webhook verifies in every region: the check "
+            "takes 4m in us-east, 7m in us-west and 12m in "
+            "eu-west, where the verifier caches the old "
+            "secret longest before a test webhook verifies."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=30,
+        resolve_delay_min=16,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test webhook has to verify region by region at the
+        # price each region's verifier charges — 4m in
+        # us-east, 7m in us-west and 12m in eu-west, where the
+        # verifier caches the old secret longest before a test
+        # webhook verifies. The total is 23m, 14m more than the
+        # 3m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "Check the orders, not the provider: the provider "
+            "reports every webhook delivered — look at how "
+            "many paid orders never moved to confirmed, "
+            "because a signature that fails verification is "
+            "dropped, not retried.",
+            "Look at the verifier logs, not the delivery logs: "
+            "the handler logs every inbound webhook as a "
+            "signature mismatch and returns 200, so the "
+            "provider thinks the delivery succeeded.",
+            "Publish the provider's new signing secret and "
+            "restart the verifier, then confirm a test "
+            "webhook verifies in every region before "
+            "declaring the incident mitigated; the eu-west "
+            "verifier caches the old secret longest.",
+        ),
+        impact_stages=(
+            "Paid orders stop confirming while the provider "
+            "reports every webhook delivered",
+            "Unconfirmed orders pile up while checkout keeps "
+            "returning 200",
+            "A day of paid orders with no confirmations while "
+            "every dashboard shows the provider healthy",
+        ),
+    ),
 }
 
 
