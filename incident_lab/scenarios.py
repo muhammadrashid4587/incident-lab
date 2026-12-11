@@ -5033,6 +5033,121 @@ SCENARIOS = {
             "a deleted inode",
         ),
     ),
+    "connection-drain-failure": Scenario(
+        name="connection-drain-failure",
+        service="checkout-api",
+        title="Rolling deploys reset in-flight checkouts because terminating checkout-api instances exit on SIGTERM without draining established keep-alive connections",
+        severity="high",
+        description=(
+            "A platform change shortens checkout-api's "
+            "termination grace period and removes the "
+            "preStop delay to make rolling deploys "
+            "faster, while the server itself still "
+            "exits immediately on SIGTERM: it never "
+            "stops accepting new work first, never "
+            "sends Connection: close or an HTTP/2 "
+            "GOAWAY, and never waits for requests "
+            "already running on established keep-alive "
+            "connections. Endpoint removal only steers "
+            "new connections to fresh instances, so "
+            "every rollout wave and every scale-in "
+            "resets the checkouts pinned to the old "
+            "instances mid-request, even though the "
+            "new version is healthy. This is not "
+            "kubernetes-pdb-stuck-drain, where eviction "
+            "is refused and pods keep serving — here "
+            "eviction succeeds too abruptly and "
+            "traffic is dropped; it is not "
+            "load-balancer-ingress-outage, where new "
+            "traffic is routed to a dead pool — here "
+            "new connections land on healthy instances "
+            "and only established connections to "
+            "terminating ones reset; and it is not "
+            "deploy-regression, where the new code "
+            "errors continuously — here error spikes "
+            "line up exactly with termination "
+            "timestamps and a rollback would drop "
+            "in-flight work the same way. The team "
+            "must not simply raise the grace period "
+            "and hope, because a process that exits "
+            "on SIGTERM ignores it, nor force-delete "
+            "stuck instances to finish the rollout; "
+            "instead pause rollouts and scale-in, "
+            "restore a preStop delay long enough for "
+            "endpoint removal to propagate, make "
+            "shutdown stop accepting, signal close on "
+            "existing connections and drain in-flight "
+            "requests within a grace period longer "
+            "than the drain, and alert on resets "
+            "correlated with terminations. The "
+            "primary acks in 4m, on time against the "
+            "standard policy's 5m window, then pauses "
+            "the rollout while the impact grows from "
+            "resets at each wave to client retries "
+            "amplifying load and leaving some orders "
+            "in an unknown state to deploys and "
+            "scale-in frozen because no instance can "
+            "be retired safely. The fix is only real "
+            "once a canary drain in every region "
+            "proves all three halves — a long "
+            "in-flight request on an established "
+            "connection completes, no new request is "
+            "routed to the draining instance, and "
+            "the connection then closes cleanly with "
+            "no resets in the load balancer logs — "
+            "the check takes 3m in us-east, 7m in "
+            "us-west and 12m in eu-west, where the "
+            "fleet is largest and the longest-lived "
+            "connections take longest to drain."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=22,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a canary drain has to prove an in-flight request on
+        # an established connection completes, no new request
+        # routes to the draining instance, and the connection
+        # closes cleanly with no resets — 3m in us-east, 7m
+        # in us-west and 12m in eu-west, where the fleet is
+        # largest. The total is 22m, 13m more than the 3m
+        # default.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If 502s and resets line up exactly with "
+            "instance termination timestamps while new "
+            "instances stay healthy, suspect draining, "
+            "not the new code: endpoint removal only "
+            "steers new connections.",
+            "Do not just raise the grace period for a "
+            "process that exits on SIGTERM, and do not "
+            "force-delete instances to finish a "
+            "rollout; pause rollouts and scale-in "
+            "until shutdown actually drains.",
+            "Restore the preStop propagation delay, "
+            "stop accepting, send Connection: close "
+            "or GOAWAY and drain in-flight requests, "
+            "then prove it per region with a canary "
+            "drain — in-flight completes, no new "
+            "requests route there, zero resets; "
+            "eu-west's fleet is largest.",
+        ),
+        impact_stages=(
+            "Each rollout wave resets checkouts on "
+            "established connections to terminating "
+            "instances while fresh instances serve "
+            "new requests normally",
+            "Client retries amplify load and some "
+            "orders are left in an unknown state "
+            "after their connection reset mid-request",
+            "Deploys and scale-in are frozen because "
+            "no instance can be retired without "
+            "dropping in-flight checkouts",
+        ),
+    ),
 }
 
 
