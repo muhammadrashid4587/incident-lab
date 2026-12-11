@@ -16688,6 +16688,223 @@ class TestKubernetesPdbStuckDrainScenario(unittest.TestCase):
         self.assertIn("76/100", out)
 
 
+class TestInodeExhaustionScenario(unittest.TestCase):
+    """inode-exhaustion: millions of tiny thumbnail marker
+    files exhaust every inode on the cache volume, so
+    creating any new file fails with ENOSPC while df still
+    shows most bytes free.
+
+    Distinct from disk-full (the bytes are gone; here they
+    were never the constraint), from
+    connection-pool-exhaustion (one process runs out of
+    pooled connections; here every process on the host
+    fails to create files) and from memory-leak (RAM fills;
+    here the filesystem metadata table filled).
+
+    The primary acks on time in 3m, mitigates in 28m and
+    scores 92, burning 71.8% of the monthly error budget.
+    Confirming a probe can create, read back and delete a
+    new marker with inode use below threshold in every
+    region costs 23m: 4m in us-east, 7m in us-west and 12m
+    in eu-west, where the tiny-file backlog is largest —
+    so mitigation lands at 54m and the score drops to 81,
+    7 points below the 88 the 3m-default costs scored, and
+    the burn reaches 125.0%.
+    """
+
+    def test_inode_exhaustion_scenario(self):
+        scenario = get("inode-exhaustion")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "thumbnail-cache")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 23)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_92(self):
+        result = simulate(
+            get("inode-exhaustion"), DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 3m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 31)
+        self.assertEqual(score.time_to_resolve_min, 45)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (3m to ack inside the
+        # 5m grace) - 8 (31m to mitigate past the 15m grace,
+        # halved) = 92.
+        self.assertEqual(score.points, 92)
+        # Downtime 31m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 31)
+        self.assertEqual(score.error_budget_burn_pct, 71.8)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("inode-exhaustion").impact_stages[:1]))
+
+    def test_verified_per_region_scores_81(self):
+        result = simulate(
+            get("inode-exhaustion"), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 23)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        # The primary acks at 3m, so the checks land at 7m,
+        # 14m and 26m: the 12m eu-west check is what pushes
+        # mitigation to 54m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (14, "us-west"),
+             (26, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 54)
+        self.assertEqual(score.time_to_resolve_min, 68)
+        # 100 - 0 - 0 - 19 (54m to mitigate past the 15m
+        # grace, halved) = 81 — seven points below the 88
+        # the 3m-default costs scored.
+        self.assertEqual(score.points, 81)
+        self.assertEqual(score.downtime_min, 54)
+        self.assertEqual(score.error_budget_burn_pct, 125.0)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 7m, eu-west 12m, +23m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 7, "eu-west": 12})
+
+    def test_default_cost_run_scores_88(self):
+        default = replace(
+            get("inode-exhaustion"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 6m, 9m
+        # and 12m for a 9m total, mitigation at 40m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 40)
+        self.assertEqual(result.score.time_to_resolve_min, 54)
+        self.assertEqual(result.score.points, 88)
+        self.assertEqual(result.score.error_budget_burn_pct, 92.6)
+
+    def test_what_if_turning_verification_on_costs_11_points(self):
+        base = simulate(
+            get("inode-exhaustion"), DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 81)
+        self.assertEqual(outcome.points_delta, -11)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("inode-exhaustion"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 28\nresolve 14\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("inode-exhaustion"), DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 81)
+        plain_drill = run_drill(
+            get("inode-exhaustion"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 28\nresolve 14\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("inode-exhaustion"), DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 92)
+
+    def test_template_round_trips_inode_exhaustion(self):
+        data = scenario_to_dict(get("inode-exhaustion"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"inode-exhaustion": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["inode-exhaustion"],
+                         get("inode-exhaustion"))
+
+    def test_shift_runs_inode_exhaustion_like_a_run(self):
+        # inode-exhaustion burns 71.8% of the budget and
+        # disk-full another 53.2%, so a shift that schedules
+        # it first runs disk-full too and skips latency-spike.
+        shift = simulate_shift(
+            [get("inode-exhaustion"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [92, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 125.0)
+        # Skipped incidents count as 0 in the shift mean:
+        # (92 + 96 + 0) / 3 = 62.7.
+        self.assertEqual(shift.shift_points, 62.7)
+        verified = simulate_shift(
+            [get("inode-exhaustion")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [81])
+        self.assertEqual(verified.total_burn_pct, 125.0)
+
+    def test_cli_runs_inode_exhaustion(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "inode-exhaustion"]), 0)
+        self.assertIn("92/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "inode-exhaustion",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     23m "
+            "(us-east 4m, us-west 7m, eu-west 12m)", out)
+        self.assertIn("81/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -17909,7 +18126,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.109.0", text)
+        self.assertIn("Generated by incident-lab 0.110.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -18112,7 +18329,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.109.0")
+                         "incident-lab 0.110.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -18773,7 +18990,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.109.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.110.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

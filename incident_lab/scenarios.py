@@ -4815,6 +4815,111 @@ SCENARIOS = {
             "running checkout pods stay healthy",
         ),
     ),
+    "inode-exhaustion": Scenario(
+        name="inode-exhaustion",
+        service="thumbnail-cache",
+        title="Millions of tiny thumbnail marker files exhaust every inode on the cache volume, so creating any new file fails with ENOSPC while df still shows most bytes free",
+        severity="high",
+        description=(
+            "The thumbnail worker writes one tiny marker "
+            "file per image variant into a single spool "
+            "directory, and its cleanup job only runs "
+            "when the directory passes a size threshold "
+            "that millions of near-empty files never "
+            "reach. The volume runs out of inodes while "
+            "df still shows 58% of its bytes free, so "
+            "creating any new file fails with ENOSPC: "
+            "new thumbnails cannot be written, uploads "
+            "that need a temp file fail, and even "
+            "touching a lockfile errors, while reads and "
+            "appends to existing log files keep working "
+            "and the disk-usage dashboard stays green "
+            "because nobody alerted on df -i. This is "
+            "not disk-full, where the bytes themselves "
+            "are gone and freeing WAL segments restores "
+            "writes — here the bytes were never the "
+            "constraint and deleting a few large files "
+            "frees almost no inodes; it is not "
+            "connection-pool-exhaustion, where a process "
+            "runs out of pooled connections or file "
+            "descriptors — here every process on the "
+            "host fails to create files, including a "
+            "shell; and it is not memory-leak, where RAM "
+            "fills and the OOM killer fires — here "
+            "memory is healthy and the filesystem "
+            "metadata table is what filled. The team "
+            "must not rm -rf the spool directory in "
+            "place, because unlinking millions of files "
+            "from one huge directory can stall on "
+            "directory locks and delete markers for "
+            "in-flight work; instead stop the marker "
+            "writer, rename the spool directory aside "
+            "so new work starts in a fresh one, delete "
+            "the renamed tree in throttled batches, and "
+            "fix the cause — pack markers into a single "
+            "manifest store, expire by file count and "
+            "age rather than bytes, shard any remaining "
+            "spool by prefix, and alert on inode use "
+            "alongside byte use. The primary acks in "
+            "3m, on time against the standard policy's "
+            "5m window, then renames and drains the "
+            "spool while the impact grows from new-file "
+            "creation failing to uploads failing to "
+            "every service on the host unable to create "
+            "temp or lock files. The fix is only real "
+            "once a probe in every region creates, "
+            "reads back and deletes a new thumbnail "
+            "marker and confirms inode use is back "
+            "below threshold with cleanup keeping pace "
+            "— the check takes 4m in us-east, 7m in "
+            "us-west and 12m in eu-west, where the "
+            "backlog of tiny files is largest and "
+            "sampling the renamed tree to confirm the "
+            "batched deletion is keeping up takes "
+            "longest."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=28,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to create, read back and delete a new
+        # thumbnail marker, then confirm inode use is below
+        # threshold and cleanup is keeping pace — 4m in
+        # us-east, 7m in us-west and 12m in eu-west, where
+        # the tiny-file backlog is largest. The total is
+        # 23m, 14m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "Run df -i before trusting df: ENOSPC with "
+            "bytes free means inodes, and millions of "
+            "tiny files can exhaust them while the "
+            "disk-usage dashboard stays green.",
+            "Do not rm -rf the spool in place; stop the "
+            "marker writer, rename the directory aside "
+            "so new work starts fresh, then delete the "
+            "renamed tree in throttled batches.",
+            "Pack markers into one manifest store, "
+            "expire by count and age not bytes, alert "
+            "on inode use, then prove it per region — "
+            "a probe creates, reads and deletes a new "
+            "marker with inode use below threshold; "
+            "eu-west's backlog is largest.",
+        ),
+        impact_stages=(
+            "New-file creation fails with ENOSPC while "
+            "df shows 58% of bytes free and df -i is "
+            "at 100%",
+            "Uploads needing temp files fail and new "
+            "thumbnails cannot be written",
+            "Every service on the host fails to create "
+            "temp or lock files while reads and log "
+            "appends keep working",
+        ),
+    ),
 }
 
 
