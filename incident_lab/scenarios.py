@@ -4282,6 +4282,102 @@ SCENARIOS = {
             "every dashboard shows the provider healthy",
         ),
     ),
+    "db-split-brain": Scenario(
+        name="db-split-brain",
+        service="orders-db",
+        title="A failed failover promotes a stale replica while the old primary keeps accepting writes, so two primaries diverge and orders land on both sides",
+        severity="critical",
+        description=(
+            "The primary database stops answering the health "
+            "checker for ninety seconds — a garbage-collection "
+            "pause, not a crash — so the failover controller "
+            "declares it dead and promotes the replica. But "
+            "the old primary never actually died: it comes "
+            "back from the pause still believing it is "
+            "primary and keeps accepting writes, while the "
+            "promoted replica also accepts writes as the new "
+            "primary, so the same order IDs land on both "
+            "sides with different contents and the two "
+            "databases diverge. This is not the clean "
+            "cutover of db-failover, where the primary is "
+            "down and the replica takes over alone — here "
+            "the old primary is alive and writing too; and "
+            "it is not the partition of network-partition, "
+            "where the datacenter link drops and traffic "
+            "fails over to one side — here the network is "
+            "fine, both primaries are reachable and both "
+            "accept writes; and it is not the stale reads "
+            "of replica-lag-stale-reads, where a replica "
+            "falls behind and serves old data — here the "
+            "replica is ahead as a second primary and the "
+            "writes diverge, not the reads lagging. There "
+            "is no clean alert, because both primaries "
+            "report healthy, replication shows no lag "
+            "because there is no replication between two "
+            "primaries, and the write error rate stays low "
+            "— each side accepts its own writes — so "
+            "nobody knows the data split until a customer "
+            "sees an order with the wrong items and a look "
+            "at both primaries shows the same order IDs "
+            "with different contents; the team has to "
+            "fence the old primary so it stops accepting "
+            "writes, pick the side with the freshest "
+            "writes and reconcile the divergent orders, "
+            "because restarting the old primary changes "
+            "nothing — it comes back believing it is "
+            "primary again — and waiting for the next "
+            "failover leaves another day of orders "
+            "landing on both sides. The fix is only real "
+            "once a canary write on the surviving primary "
+            "is confirmed readable in every region: the "
+            "check takes 5m in us-east, 9m in us-west and "
+            "13m in eu-west, where the fence has to "
+            "propagate furthest before a read confirms the "
+            "old primary stopped accepting writes."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=35,
+        resolve_delay_min=18,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # canary write on the surviving primary has to be
+        # confirmed readable region by region at the price each
+        # region's fence charges — 5m in us-east, 9m in us-west
+        # and 13m in eu-west, where the fence has to propagate
+        # furthest before a read confirms the old primary
+        # stopped accepting writes. The total is 27m, 18m more
+        # than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "Check the data on both primaries, not the health "
+            "checks: both report healthy — compare the same "
+            "order IDs on each side, because two primaries "
+            "accepting writes diverge silently.",
+            "Look at the failover controller's decision, not "
+            "the database: it promoted the replica on a "
+            "missed heartbeat while the old primary was only "
+            "paused, so the promotion was never a clean "
+            "cutover.",
+            "Fence the old primary before reconciling, then "
+            "confirm a canary write on the surviving primary "
+            "reads back in every region before declaring the "
+            "incident mitigated; the eu-west fence propagates "
+            "slowest.",
+        ),
+        impact_stages=(
+            "Orders landing on both sides: the old primary "
+            "and the promoted replica both accept writes "
+            "while each reports healthy",
+            "Same order IDs, different contents: the two "
+            "primaries diverge while the write error rate "
+            "stays low",
+            "A day of split orders while every health check "
+            "shows the database healthy",
+        ),
+    ),
 }
 
 
