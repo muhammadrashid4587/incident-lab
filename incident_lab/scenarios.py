@@ -4480,6 +4480,111 @@ SCENARIOS = {
             "late",
         ),
     ),
+    "third-party-api-version-sunset": Scenario(
+        name="third-party-api-version-sunset",
+        service="checkout-shipping-rates",
+        title="Shipping-rate vendor removes API v2 on its sunset date, so every checkout quote answers 410 Gone while vendor v3 stays healthy",
+        severity="critical",
+        description=(
+            "The shipping-rate vendor announced twelve months "
+            "ago that API v2 would be removed today, sent "
+            "deprecation warnings in every v2 response, and "
+            "the migration ticket kept slipping because v2 "
+            "still worked: at midnight the vendor deletes "
+            "the v2 endpoints, so the checkout client pinned "
+            "to /v2/rates gets 410 Gone on every shipping "
+            "quote and no order can price delivery, while "
+            "the vendor's v3 API is healthy and answering "
+            "normally for everyone who migrated. This is "
+            "not third-party-api-quota-outage, where the "
+            "vendor API still exists and an emergency quota "
+            "increase or a fallback table restores it — "
+            "here there is no quota to raise and no v2 left "
+            "to call; it is not dependency-release-breakage, "
+            "where a library we pulled changed under us and "
+            "pinning it back restores the old behaviour — "
+            "here nothing on our side changed and rolling "
+            "back only restores a client for an endpoint "
+            "that no longer exists; and it is not "
+            "cert-expiry, where our own credential lapses "
+            "and renewing it restores service — here the "
+            "contract itself expired and cannot be renewed, "
+            "only migrated forward to v3, whose OAuth "
+            "credentials, nested parcel object and "
+            "minor-unit amounts all differ from v2. There "
+            "is no clean alert, because the vendor status "
+            "page is green, we shipped no deploy, and the "
+            "410s look like client errors rather than a "
+            "vendor outage, so nobody connects the failed "
+            "quotes to the sunset date until support "
+            "reports checkout cannot price delivery and a "
+            "curl of /v2/rates returns the vendor's sunset "
+            "notice; the team has to stop retrying the dead "
+            "endpoint, turn on the flat-rate shipping "
+            "fallback so orders can complete, and ship the "
+            "emergency v3 adapter — new credentials, field "
+            "mapping and amount conversion — because waiting "
+            "for the vendor to restore v2 is waiting for a "
+            "version they announced they would never bring "
+            "back. The primary acks in 4m, on time against "
+            "the standard policy's 5m window, then enables "
+            "the fallback and ships the v3 adapter while "
+            "the impact grows from quotes answering 410 to "
+            "checkout unable to price delivery to orders "
+            "abandoned at the shipping step. The fix is "
+            "only real once a test checkout gets a live v3 "
+            "shipping quote whose total matches the carrier "
+            "rate card in every region: the check takes 5m "
+            "in us-east, 9m in us-west and 14m in eu-west, "
+            "where the EU carrier rate cards and address "
+            "formats have to be revalidated against v3 "
+            "before a quote proves the migration is right."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=34,
+        resolve_delay_min=15,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test checkout has to get a live v3 shipping quote
+        # matching the carrier rate card, region by region at
+        # the price each region's rate card charges — 5m in
+        # us-east, 9m in us-west and 14m in eu-west, where the
+        # EU carrier rate cards and address formats revalidate
+        # slowest against v3. The total is 28m, 19m more than
+        # the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "Read the status code before the vendor status "
+            "page: 410 Gone from a pinned /v2/ endpoint on "
+            "the announced sunset date is a removed version, "
+            "not a vendor outage — v3 is healthy and v2 is "
+            "never coming back.",
+            "Stop retrying the dead endpoint and turn on "
+            "the flat-rate shipping fallback first, so "
+            "orders can complete while the v3 adapter is "
+            "built; rolling back our client only restores "
+            "calls to an endpoint that no longer exists.",
+            "Migrate forward, not back: v3 needs OAuth "
+            "credentials, a nested parcel object and "
+            "minor-unit amounts, then confirm a test "
+            "checkout's live v3 quote matches the carrier "
+            "rate card in every region before declaring "
+            "the incident mitigated; eu-west rate cards "
+            "revalidate slowest.",
+        ),
+        impact_stages=(
+            "Quotes answering 410: the vendor deletes API "
+            "v2 on schedule while its status page and v3 "
+            "stay green",
+            "Checkout cannot price delivery: every shipping "
+            "quote fails and the cached rates expire",
+            "Orders abandoned at the shipping step while "
+            "the team ships an emergency v3 migration",
+        ),
+    ),
 }
 
 
