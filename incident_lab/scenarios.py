@@ -4920,6 +4920,119 @@ SCENARIOS = {
             "appends keep working",
         ),
     ),
+    "log-rotation-failure": Scenario(
+        name="log-rotation-failure",
+        service="checkout-api",
+        title="Log rotation renames checkout-api's log but the process never reopens it, so it keeps writing to a deleted inode while the new log stays empty and the disk fills invisibly",
+        severity="high",
+        description=(
+            "A hardening change rewrites checkout-api's "
+            "logrotate rule from copytruncate to the "
+            "rename-and-create pattern, but drops the "
+            "postrotate hook that signalled the process "
+            "to reopen its log file. At midnight "
+            "logrotate renames app.log, creates a fresh "
+            "empty one, and on the next cycle compresses "
+            "and deletes the renamed file — while "
+            "checkout-api still holds the old inode open "
+            "and keeps writing every request line into "
+            "it. The new app.log stays empty, so the log "
+            "shipper tails nothing and dashboards go "
+            "quiet as if traffic stopped, while the "
+            "deleted-but-open inode grows without bound: "
+            "df climbs toward full but du cannot find "
+            "the bytes, because no directory entry "
+            "points at them any more. This is not "
+            "disk-full, where WAL segments visibly "
+            "consume the bytes and freeing them restores "
+            "writes — here the space is held by an "
+            "unlinked file only the process can release; "
+            "it is not inode-exhaustion, where millions "
+            "of tiny files exhaust metadata while bytes "
+            "stay free — here one huge deleted file "
+            "consumes the bytes; and it is not "
+            "observability-outage, where the pipeline "
+            "itself is down — here the shipper is healthy "
+            "and faithfully tailing an empty file while "
+            "the real lines go to an inode nobody can "
+            "see. The team must not truncate or delete "
+            "files blindly or kill -9 the process to "
+            "free space, because that drops in-flight "
+            "checkouts and destroys the only copy of the "
+            "missing logs; instead confirm with lsof +L1 "
+            "and /proc/<pid>/fd which deleted inode each "
+            "instance holds, copy it out through the fd "
+            "if the logs are needed, signal a graceful "
+            "reopen (or rolling-restart one instance at "
+            "a time where no reopen signal exists), "
+            "restore a correct postrotate hook or "
+            "copytruncate, and alert on deleted-open "
+            "bytes, df-versus-du divergence and log "
+            "freshness, not just disk percent. The "
+            "primary acks in 4m, on time against the "
+            "standard policy's 5m window, then reopens "
+            "logs instance by instance while the impact "
+            "grows from an empty new log and silent "
+            "dashboards to df climbing with no visible "
+            "file to blame to writes failing as the "
+            "volume fills. The fix is only real once a "
+            "forced rotation in every region proves both "
+            "halves — new request lines land in the fresh "
+            "app.log and reach the shipper, and "
+            "deleted-open bytes fall to zero with df and "
+            "du agreeing again — the check takes 3m in "
+            "us-east, 6m in us-west and 10m in eu-west, "
+            "where the deleted-open backlog is largest "
+            "and draining instances one at a time takes "
+            "longest."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=26,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a forced rotation has to prove new lines land in the
+        # fresh app.log and reach the shipper while
+        # deleted-open bytes fall to zero — 3m in us-east, 6m
+        # in us-west and 10m in eu-west, where the
+        # deleted-open backlog is largest. The total is 19m,
+        # 10m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 6, "eu-west": 10,
+        },
+        hints=(
+            "When df climbs but du cannot find the "
+            "bytes, run lsof +L1: a deleted-but-open "
+            "log inode is invisible to directory "
+            "listings and only the holding process "
+            "can release it.",
+            "Do not kill -9 or truncate blindly to "
+            "free space; copy the deleted inode out "
+            "through /proc/<pid>/fd if the logs "
+            "matter, then signal a graceful reopen "
+            "or rolling-restart one instance at a "
+            "time.",
+            "Restore the postrotate reopen hook or "
+            "copytruncate, alert on deleted-open "
+            "bytes and log freshness, then prove it "
+            "per region — a forced rotation puts new "
+            "lines in the fresh log, the shipper "
+            "ingests them, and df and du agree; "
+            "eu-west's backlog is largest.",
+        ),
+        impact_stages=(
+            "Rotation renames the log but checkout-api "
+            "keeps writing to the deleted inode; the "
+            "new app.log stays empty and dashboards "
+            "go quiet",
+            "df climbs toward full while du cannot "
+            "find the bytes held by the unlinked file",
+            "Writes start failing as the volume fills, "
+            "with the only copy of recent logs inside "
+            "a deleted inode",
+        ),
+    ),
 }
 
 
