@@ -5613,6 +5613,157 @@ SCENARIOS = {
             "saturated after peak volume passes",
         ),
     ),
+    "dns-cache-poisoning": Scenario(
+        name="dns-cache-poisoning",
+        service="checkout-dns-resolver",
+        title="Forged replies poison checkout's recursive resolver cache with an attacker address for the payment processor's hostname, so DNS answers successfully but wrongly and payment calls fail TLS validation while authoritative DNS stays correct",
+        severity="critical",
+        description=(
+            "An attacker floods the checkout fleet's "
+            "recursive resolver with forged replies for "
+            "the payment processor's hostname while a "
+            "legitimate lookup is outstanding. The "
+            "resolver was rebuilt without DNSSEC "
+            "validation, source-port randomisation or "
+            "0x20 case randomisation, and it accepts "
+            "out-of-bailiwick glue, so one forged reply "
+            "wins the race: a poisoned A record "
+            "pointing at an attacker-controlled address "
+            "is cached with a 24-hour TTL. DNS now "
+            "answers quickly and successfully, but "
+            "wrongly — checkout's payment calls land on "
+            "a lookalike server, TLS certificate "
+            "validation fails for most calls, and any "
+            "client that skips verification would send "
+            "payment traffic to the attacker, while the "
+            "authoritative zone, the processor itself "
+            "and every other hostname stay healthy and "
+            "a query sent straight to the authoritative "
+            "servers returns the correct address. This "
+            "is not dns-outage, where lookups fail with "
+            "SERVFAIL or time out and failing over to a "
+            "backup provider restores resolution — here "
+            "resolution succeeds and failover changes "
+            "nothing until the poisoned cache entry is "
+            "purged; it is not "
+            "dns-stale-record-migration, where the "
+            "cached answer was once correct and merely "
+            "outlived a migration on its long TTL — "
+            "here the answer was never correct and was "
+            "planted by a third party; it is not "
+            "dnssec-signature-expiry, where validating "
+            "resolvers reject a zone whose signatures "
+            "lapsed — here nobody validates at all, "
+            "which is exactly why the forgery is "
+            "believed; it is not cache-poisoning, where "
+            "application cache entries collide across "
+            "stores and shoppers see another store's "
+            "prices — here no application cache is "
+            "involved and the poison sits in the "
+            "resolver, below every application; and it "
+            "is not bgp-route-leak, where DNS answers "
+            "correctly and routing pulls traffic to the "
+            "wrong point of presence — here routing is "
+            "fine and the address itself is a lie. The "
+            "team must not simply restart checkout or "
+            "wait for the TTL, because the poisoned "
+            "entry survives restarts of everything "
+            "except the resolver and has 24 hours to "
+            "run, nor flush the cache and declare "
+            "victory while the resolver still accepts "
+            "forged replies, because the attacker can "
+            "re-poison it on the next lookup; instead "
+            "purge the poisoned entry from every "
+            "resolver, block the attacker address at "
+            "egress, turn DNSSEC validation back on, "
+            "restore source-port and 0x20 "
+            "randomisation, reject out-of-bailiwick "
+            "glue, pin or allowlist the processor's "
+            "address range as a stopgap, audit whether "
+            "any payment call completed against the "
+            "attacker address, and alert on resolver "
+            "answers that disagree with the "
+            "authoritative zone. The primary acks in "
+            "4m, on time against the standard policy's "
+            "5m window, then purges and hardens the "
+            "resolvers while the impact grows from "
+            "intermittent TLS failures on payment calls "
+            "to every payment call resolving to the "
+            "attacker to retries and re-poisoning "
+            "attempts keeping the bad answer alive. The "
+            "fix is only real once a probe in every "
+            "region proves both halves — the resolver's "
+            "answer matches the authoritative answer, a "
+            "canary payment call completes with the "
+            "processor's real certificate, and a "
+            "deliberately forged reply is rejected "
+            "instead of cached — the check takes 4m in "
+            "us-east, 7m in us-west and 12m in eu-west, "
+            "where the resolver fleet is largest and "
+            "the poisoned entry was replicated to the "
+            "most caches."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=28,
+        resolve_delay_min=16,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to compare the resolver's answer with
+        # the authoritative answer, complete a canary payment
+        # call against the processor's real certificate, and
+        # confirm a forged reply is rejected instead of
+        # cached — 4m in us-east, 7m in us-west and 12m in
+        # eu-west, where the resolver fleet is largest and
+        # the poisoned entry reached the most caches. The
+        # total is 23m, 14m more than the 9m default-cost
+        # total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+
+            "If DNS answers fast and successfully but "
+            "TLS validation fails and the address "
+            "disagrees with a direct authoritative "
+            "query, suspect a poisoned resolver cache, "
+            "not an outage: compare resolver and "
+            "authoritative answers and check the cached "
+            "TTL.",
+            "Do not just flush the cache or restart "
+            "checkout — the entry has a 24-hour TTL and "
+            "an unhardened resolver can be re-poisoned "
+            "on the next lookup; purge every resolver, "
+            "block the attacker address, and restore "
+            "DNSSEC validation, source-port and 0x20 "
+            "randomisation and bailiwick checking.",
+            "Audit whether any payment call completed "
+            "against the attacker address, alert on "
+            "resolver answers that disagree with the "
+            "authoritative zone, then prove it per "
+            "region — resolver matches authoritative, a "
+            "canary payment call sees the real "
+            "certificate and a forged reply is "
+            "rejected; eu-west is slowest.",
+        ),
+        impact_stages=(
+
+            "Payment calls intermittently fail TLS "
+            "validation as checkout's resolver starts "
+            "returning a poisoned address for the "
+            "processor's hostname, while authoritative "
+            "DNS stays correct",
+            "Every payment call resolves to the "
+            "attacker-controlled address cached with a "
+            "24-hour TTL, so checkout cannot reach the "
+            "real processor even though DNS answers "
+            "successfully",
+            "Retries keep hitting the poisoned entry "
+            "and the attacker re-poisons any resolver "
+            "that is flushed without hardening, keeping "
+            "the bad answer alive",
+        ),
+    ),
 }
 
 
