@@ -4705,6 +4705,116 @@ SCENARIOS = {
             "support cannot call it an outage",
         ),
     ),
+    "kubernetes-pdb-stuck-drain": Scenario(
+        name="kubernetes-pdb-stuck-drain",
+        service="kubernetes-nodes",
+        title="A PodDisruptionBudget set to minAvailable 100% allows zero voluntary disruptions, so a node drain can never evict the checkout pods and the node-pool upgrade stalls",
+        severity="high",
+        description=(
+            "A platform template sets checkout's "
+            "PodDisruptionBudget to minAvailable: 100% "
+            "intending to protect it during voluntary "
+            "disruptions, but with three desired replicas "
+            "and three healthy pods that arithmetic leaves "
+            "disruptionsAllowed at zero forever. When the "
+            "node-pool upgrade cordons a node and drains "
+            "it, the eviction API correctly answers 429 "
+            "TooManyRequests for every checkout pod on "
+            "that node, the drain retries without "
+            "progress, the old node cannot terminate and "
+            "the upgrade stalls with one node's capacity "
+            "cordoned off, so rollout and autoscaling pods "
+            "start pending while the running checkout "
+            "pods stay healthy. This is not "
+            "kubernetes-control-plane-outage, where "
+            "kubectl and the scheduler themselves are "
+            "down — here the API server is healthy and "
+            "rejecting evictions exactly as the PDB "
+            "instructs; it is not spot-instance-"
+            "reclamation, where involuntary termination "
+            "takes the node away and PDBs do not apply — "
+            "here the node is still present and only "
+            "voluntary eviction is blocked; and it is "
+            "not runaway-autoscaler, where the replica "
+            "count itself is out of control — here the "
+            "count is correct and the disruption budget "
+            "forbids moving any of it. The team must not "
+            "force-delete the pods or delete the PDB to "
+            "unblock the drain, because that can drop "
+            "checkout below safe capacity with no "
+            "replacement ready; instead scale checkout "
+            "up first, wait for the extra replica to be "
+            "ready on another node so the budget allows "
+            "one disruption, let the drain evict and "
+            "replace pods one at a time, then restore "
+            "the replica count and fix the template to "
+            "maxUnavailable: 1, and audit every other PDB "
+            "whose minAvailable meets or exceeds its "
+            "replica count or whose selector matches a "
+            "single-replica workload. The primary acks "
+            "in 4m, on time against the standard "
+            "policy's 5m window, then scales checkout "
+            "up and drains while the impact grows from "
+            "evictions refused to the upgrade stalled "
+            "with capacity cordoned off to new pods "
+            "pending for want of a node. The fix is only "
+            "real once a canary drain in every region "
+            "proves both halves: a test pod is evicted "
+            "only after its replacement is ready "
+            "elsewhere, and the restored PDB still "
+            "refuses a second simultaneous disruption — "
+            "the check takes 4m in us-east, 8m in "
+            "us-west and 13m in eu-west, where the node "
+            "pool is smallest and the replacement pod's "
+            "image pull and readiness checks take "
+            "longest before the drain can proceed."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=34,
+        resolve_delay_min=16,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a canary drain has to evict a test pod only after
+        # its replacement is ready elsewhere, then confirm
+        # the restored PDB still refuses a second simultaneous
+        # disruption — 4m in us-east, 8m in us-west and 13m
+        # in eu-west, where the node pool is smallest and
+        # image pull plus readiness take longest. The total
+        # is 25m, 16m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "Read disruptionsAllowed before blaming the "
+            "drain: minAvailable: 100% with every replica "
+            "healthy allows zero voluntary disruptions, so "
+            "the eviction API's 429s are the PDB working "
+            "as configured, not a control-plane failure.",
+            "Do not force-delete pods or delete the PDB; "
+            "scale checkout up first and wait for the "
+            "extra replica to be ready on another node, "
+            "so the budget permits one eviction at a "
+            "time with a replacement already serving.",
+            "Fix the template to maxUnavailable: 1 and "
+            "audit every PDB whose minAvailable meets or "
+            "exceeds its replica count, then prove both "
+            "halves per region — a canary drain moves a "
+            "pod only after its replacement is ready, "
+            "and a second simultaneous disruption is "
+            "still refused; eu-west replacement readiness "
+            "is slowest.",
+        ),
+        impact_stages=(
+            "Evictions refused: minAvailable 100% leaves "
+            "disruptionsAllowed at zero and the drain "
+            "retries without progress",
+            "Node-pool upgrade stalled with one node's "
+            "capacity cordoned off",
+            "Rollout and autoscaling pods pending while "
+            "running checkout pods stay healthy",
+        ),
+    ),
 }
 
 
