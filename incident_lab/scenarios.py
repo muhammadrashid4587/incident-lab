@@ -5433,6 +5433,186 @@ SCENARIOS = {
             "error path is fixed",
         ),
     ),
+    "ephemeral-port-exhaustion": Scenario(
+        name="ephemeral-port-exhaustion",
+        service="checkout-egress",
+        title="Disabling keep-alive makes every checkout open a fresh connection through one NAT gateway to a single inventory endpoint, exhausting its ephemeral ports so new outbound connections fail with EADDRNOTAVAIL while inbound traffic and other destinations stay healthy",
+        severity="high",
+        description=(
+            "A deploy turns off HTTP keep-alive "
+            "and builds a fresh client for every "
+            "inventory check, so each checkout "
+            "opens a brand-new TCP connection "
+            "instead of reusing a pooled one. "
+            "Every instance in the region egresses "
+            "through a single NAT gateway with "
+            "one public IP, and the inventory "
+            "vendor answers on a single IP at "
+            "port 443, so every connection shares "
+            "the same destination tuple and the "
+            "gateway has only its 65536 ephemeral "
+            "source ports to hand out for that "
+            "tuple. At a peak of roughly 600 new "
+            "connections a second, with each "
+            "closed mapping held for about 120s "
+            "before its port can be reused, the "
+            "gateway needs more ports than exist: "
+            "new connections start failing with "
+            "EADDRNOTAVAIL, 'Cannot assign "
+            "requested address', and NAT "
+            "port-allocation errors climb, while "
+            "inbound traffic, established "
+            "connections, connections to every "
+            "other destination, CPU, memory and "
+            "the vendor itself all stay healthy — "
+            "the vendor simply sees its inbound "
+            "traffic fall away, and each client "
+            "retry opens yet another connection "
+            "attempt against the same exhausted "
+            "tuple. This is not "
+            "file-descriptor-exhaustion, where a "
+            "process leaks descriptors to its "
+            "RLIMIT_NOFILE and accept() and file "
+            "opens fail with EMFILE — here "
+            "sockets are closed properly, "
+            "descriptor counts are low, accept() "
+            "and files work fine, and the scarce "
+            "resource is source-port space for "
+            "one destination tuple at the NAT "
+            "gateway; it is not "
+            "connection-pool-exhaustion, where "
+            "threads queue waiting for one of a "
+            "bounded set of pooled database "
+            "connections — here there is no pool "
+            "to wait for, threads are free, and "
+            "the kernel and gateway cannot assign "
+            "a source port at all; and it is not "
+            "connection-drain-failure, where "
+            "terminating instances reset "
+            "established keep-alive connections "
+            "mid-request — here established "
+            "connections survive untouched and "
+            "only creating new outbound "
+            "connections to the one vendor "
+            "endpoint fails. The team must not "
+            "simply widen the host ephemeral "
+            "range or shorten TIME_WAIT and move "
+            "on, because the bottleneck is the "
+            "single NAT IP's port space per "
+            "destination, nor restart the fleet "
+            "or replace the gateway and drop "
+            "every established mapping only for "
+            "the same connection churn to refill "
+            "it; instead restore keep-alive with "
+            "a pooled client and a bounded "
+            "connection count, add NAT gateway "
+            "IPs (one gateway per availability "
+            "zone) to spread source addresses, "
+            "spread traffic across the vendor's "
+            "endpoint addresses where it offers "
+            "more than one, back retries off "
+            "with jitter behind a circuit "
+            "breaker, and alert on NAT "
+            "port-allocation errors, active "
+            "mappings per destination and new "
+            "connections per second, not just "
+            "CPU and error rate. The primary "
+            "acks in 3m, on time against the "
+            "standard policy's 5m window, then "
+            "rolls the keep-alive fix while the "
+            "impact grows from intermittent "
+            "EADDRNOTAVAIL on inventory checks "
+            "to every new connection to the "
+            "vendor failing to retries "
+            "multiplying connection attempts "
+            "against the exhausted tuple. The "
+            "fix is only real once a probe in "
+            "every region proves both halves — a "
+            "canary checkout completes, a "
+            "sustained peak-rate run of "
+            "inventory checks reuses pooled "
+            "connections instead of opening one "
+            "per check, the gateway's active "
+            "mappings for the vendor tuple fall "
+            "back to baseline, and fresh "
+            "connections to the vendor and to "
+            "another destination both succeed "
+            "with no EADDRNOTAVAIL or "
+            "port-allocation errors — the check "
+            "takes 5m in us-east, 8m in us-west "
+            "and 13m in eu-west, where checkout "
+            "volume through the single gateway "
+            "is highest and the held-mapping "
+            "backlog takes longest to age out."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to complete a canary checkout, sustain
+        # peak-rate inventory checks and watch pooled
+        # connections get reused while the gateway's active
+        # mappings for the vendor tuple fall to baseline, and
+        # open fresh connections to the vendor and another
+        # destination with no EADDRNOTAVAIL — 5m in us-east,
+        # 8m in us-west and 13m in eu-west, where checkout
+        # volume through the single gateway is highest and
+        # the held-mapping backlog largest. The total is 26m,
+        # 17m more than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If new outbound connections to one "
+            "destination fail with EADDRNOTAVAIL "
+            "while inbound, established "
+            "connections and other destinations "
+            "are fine, suspect source ports, not "
+            "the downstream: check NAT "
+            "port-allocation errors, active "
+            "mappings per destination tuple and "
+            "new connections per second.",
+            "Do not just widen the ephemeral "
+            "range or shorten TIME_WAIT — the "
+            "bottleneck is one NAT IP's port "
+            "space per destination; restore "
+            "keep-alive and connection pooling "
+            "so checkouts stop opening a "
+            "connection each, and back retries "
+            "off with jitter.",
+            "Add NAT gateway IPs, one per "
+            "availability zone, spread vendor "
+            "endpoint addresses, alert on "
+            "port-allocation errors and mappings "
+            "per destination, then prove it per "
+            "region at peak rate — pooled "
+            "connections are reused, mappings "
+            "fall to baseline and fresh "
+            "connections succeed; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "Inventory checks intermittently "
+            "fail with EADDRNOTAVAIL as the NAT "
+            "gateway's ephemeral ports for the "
+            "vendor's single endpoint run out, "
+            "while inbound traffic and other "
+            "destinations stay healthy",
+            "Every new connection to the vendor "
+            "fails to get a source port, so "
+            "checkouts cannot confirm inventory "
+            "even though the vendor is up and "
+            "established connections keep "
+            "working",
+            "Client retries multiply fresh "
+            "connection attempts against the "
+            "same exhausted destination tuple, "
+            "keeping the gateway's port space "
+            "saturated after peak volume passes",
+        ),
+    ),
 }
 
 
