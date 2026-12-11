@@ -4378,6 +4378,108 @@ SCENARIOS = {
             "shows the database healthy",
         ),
     ),
+    "kafka-consumer-rebalance-storm": Scenario(
+        name="kafka-consumer-rebalance-storm",
+        service="orders-events",
+        title="Consumers rebalance so often they never finish a batch, so order-event lag climbs while the brokers stay healthy",
+        severity="high",
+        description=(
+            "A deploy cuts max.poll.interval.ms and raises "
+            "max.poll.records on the order-events consumers, "
+            "so a batch now takes longer to process than the "
+            "poll interval allows: the broker expels the "
+            "consumer mid-batch, the group rebalances, the "
+            "partitions move to a new owner that restarts "
+            "the same batch, and that owner is expelled too "
+            "before it can commit offsets — the group spends "
+            "its life reassigning partitions and never "
+            "finishes one, while producers keep publishing "
+            "and lag climbs. This is not kafka-outage, where "
+            "the broker cluster loses quorum and producers "
+            "cannot publish — here the brokers are healthy "
+            "and publishing works, only consumption makes "
+            "no progress; it is not queue-backlog, where a "
+            "downstream slowdown leaves consumers behind "
+            "but steadily draining and scaling them up "
+            "helps — here adding consumers triggers yet "
+            "another rebalance and makes it worse; and it "
+            "is not poison-pill, where one malformed message "
+            "crash-loops whoever reads it — here no message "
+            "is bad and no consumer crashes, the group "
+            "membership itself churns. There is no clean "
+            "alert, because broker health, producer success "
+            "and consumer CPU all look normal and each "
+            "rebalance completes successfully, so nobody "
+            "knows the group is thrashing until fulfilment "
+            "notices orders arriving hours late and the "
+            "group log shows a rebalance every few minutes "
+            "with offsets never advancing; the team has to "
+            "freeze the autoscaler so membership stops "
+            "changing, restore a poll interval longer than "
+            "a batch takes (or shrink the batch), and move "
+            "to cooperative-sticky assignment with static "
+            "membership, because restarting the consumers "
+            "only triggers the next rebalance and scaling "
+            "out feeds the storm. The primary acks in 3m, "
+            "on time against the standard policy's 5m "
+            "window, then freezes membership and retunes "
+            "the poll settings while the impact grows from "
+            "rebalances repeating to offsets frozen to "
+            "fulfilment working hours behind. The fix is "
+            "only real once a test order event is consumed "
+            "and its offset committed with no rebalance in "
+            "between in every region: the check takes 4m "
+            "in us-east, 8m in us-west and 12m in eu-west, "
+            "where the largest consumer group takes longest "
+            "to settle into a stable assignment before a "
+            "committed offset proves the storm is over."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=32,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # test order event has to be consumed and its offset
+        # committed with no rebalance in between, region by
+        # region at the price each region's group charges —
+        # 4m in us-east, 8m in us-west and 12m in eu-west,
+        # where the largest consumer group takes longest to
+        # settle into a stable assignment. The total is 24m,
+        # 15m more than the 3m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "Read the group log before the broker dashboard: "
+            "a rebalance every few minutes with offsets never "
+            "advancing is a membership storm, not a broker "
+            "outage — the brokers are healthy and producers "
+            "are publishing fine.",
+            "Freeze the autoscaler and stop restarting "
+            "consumers first: every membership change "
+            "triggers another rebalance, so scaling out or "
+            "restarting feeds the storm instead of draining "
+            "the lag.",
+            "Compare max.poll.interval.ms with how long a "
+            "batch actually takes, then confirm a test event "
+            "is consumed and its offset committed with no "
+            "rebalance in between in every region before "
+            "declaring the incident mitigated; the eu-west "
+            "group is largest and settles slowest.",
+        ),
+        impact_stages=(
+            "Rebalances repeating: partitions reassigned "
+            "every few minutes while brokers and producers "
+            "stay healthy",
+            "Offsets frozen: batches restart on each new "
+            "owner and never commit, so lag climbs while "
+            "consumer CPU looks normal",
+            "Fulfilment hours behind: orders placed on "
+            "time but picked, emailed and shipped hours "
+            "late",
+        ),
+    ),
 }
 
 
