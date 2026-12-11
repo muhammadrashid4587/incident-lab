@@ -4017,6 +4017,89 @@ SCENARIOS = {
             "database green and paid orders have nowhere to land",
         ),
     ),
+    "spot-instance-reclamation": Scenario(
+        name="spot-instance-reclamation",
+        service="render-fleet",
+        title="A spot-price spike reclaims the render fleet's spot instances, so queued jobs stall while the API and the region stay up",
+        severity="high",
+        description=(
+            "A spot-price spike reclaims the render fleet's spot "
+            "instances, so the workers vanish faster than they "
+            "can be replaced and queued render jobs stall — the "
+            "API stays up, the region stays up and on-demand "
+            "capacity is untouched, but there are no workers "
+            "left to run the queue. This is not the dark region "
+            "of cloud-region-outage, where the provider takes "
+            "every service in the region down at once — here the "
+            "region is fine and the API answers, only the spot "
+            "capacity is gone; and it is not the runaway scaling "
+            "of runaway-autoscaler, where the autoscaler adds "
+            "capacity it should not — here the autoscaler does "
+            "nothing wrong, capacity is taken away from "
+            "underneath it, and the replacements it requests "
+            "are spot again and get reclaimed too; and it is "
+            "not the slow consumers of queue-backlog, where "
+            "workers run but cannot keep up — here the queue "
+            "grows because the workers are gone, not because "
+            "they are slow. There is no clean alert, because "
+            "the fleet health checks run against the on-demand "
+            "nodes and pass, the API is up, and the queue depth "
+            "climbs slowly enough at first to look like a busy "
+            "afternoon, so nobody knows the workers are gone "
+            "until the queue age passes the render SLA and a "
+            "look at the fleet shows spot terminations "
+            "outpacing replacements; the team has to flip the "
+            "fleet to on-demand capacity and drain the queue, "
+            "because restarting the autoscaler changes nothing "
+            "— it just requests more spot that gets reclaimed "
+            "again — and waiting for spot prices to fall leaves "
+            "another day of renders unstarted. The fix is only "
+            "real once render throughput recovers in every "
+            "region: the check takes 6m in us-east, 10m in "
+            "us-west and 16m in eu-west, where the on-demand "
+            "pool fills slowest before a throughput reading "
+            "means anything."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=37,
+        resolve_delay_min=20,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # throughput reading has to recover region by region at
+        # the price each region's on-demand pool charges — 6m
+        # in us-east, 10m in us-west and 16m in eu-west, where
+        # the on-demand pool fills slowest before a reading
+        # means anything. The total is 32m, 23m more than the
+        # 3m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 10, "eu-west": 16,
+        },
+        hints=(
+            "Check the fleet, not the API: the API is up and "
+            "the region is up — look at how many render "
+            "workers are actually running, because a queue "
+            "that grows while the workers vanish is spot "
+            "reclamation, not slow consumers.",
+            "Look at the terminations, not the scaling: the "
+            "autoscaler is doing its job — the spot "
+            "terminations are outpacing the replacements, and "
+            "every replacement it requests is spot again.",
+            "Flip the fleet to on-demand capacity and drain "
+            "the queue, then confirm render throughput has "
+            "recovered in every region before declaring the "
+            "incident mitigated; the eu-west on-demand pool "
+            "fills slowest.",
+        ),
+        impact_stages=(
+            "Queued renders stall while the API stays up and "
+            "the region reports green",
+            "Queue age passes the render SLA while the fleet "
+            "health checks keep passing",
+            "Renders unstarted for a day while every dashboard "
+            "shows the region healthy",
+        ),
+    ),
 }
 
 

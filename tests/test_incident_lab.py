@@ -14882,6 +14882,225 @@ class TestOrderIdSequenceExhaustionScenario(unittest.TestCase):
         self.assertIn("75/100", out)
 
 
+class TestSpotInstanceReclamationScenario(unittest.TestCase):
+    """spot-instance-reclamation: a spot-price spike reclaims
+    the render fleet's spot instances, so queued jobs stall
+    while the API and the region stay up.
+
+    Distinct from cloud-region-outage (the provider takes
+    every service in the region down; here the region is fine
+    and the API answers, only the spot capacity is gone), from
+    runaway-autoscaler (the autoscaler adds capacity it should
+    not; here it does nothing wrong, capacity is taken away
+    from underneath it and its replacements are spot again and
+    get reclaimed too) and from queue-backlog (workers run but
+    cannot keep up; here the queue grows because the workers
+    are gone, not because they are slow).
+
+    The primary acks on time in 3m, mitigates in 37m and scores
+    88, burning 92.6% of the monthly error budget. Confirming
+    render throughput has recovered in every region costs 32m
+    — 6m in us-east, 10m in us-west and 16m in eu-west, where
+    the on-demand pool fills slowest — so mitigation lands at
+    72m and the score drops to 72, 11 points below the 83 the
+    3m-default costs scored, and the burn reaches 166.7%.
+    """
+
+    def test_spot_instance_reclamation_scenario(self):
+        scenario = get("spot-instance-reclamation")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "render-fleet")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 10,
+                          "eu-west": 16})
+        self.assertEqual(scenario.verify_delay_min_total(), 32)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_88(self):
+        result = simulate(get("spot-instance-reclamation"),
+                          DEFAULT_POLICY)
+        score = result.score
+        # Standard timeouts 5m, 5m, 10m: the primary acks 3m
+        # after being paged, inside its 5m window.
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 40)
+        self.assertEqual(score.time_to_resolve_min, 60)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 (no escalation) - 0 (3m to ack inside the 5m
+        # grace) - 12 (40m to mitigate past the 15m grace,
+        # halved) = 88.
+        self.assertEqual(score.points, 88)
+        # Downtime 40m against a 99.9% budget of 43.2m.
+        self.assertEqual(score.downtime_min, 40)
+        self.assertEqual(score.error_budget_burn_pct, 92.6)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("spot-instance-reclamation")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_72(self):
+        result = simulate(get("spot-instance-reclamation"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 32)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 10,
+                          "eu-west": 16})
+        # The primary acks at 3m, so the checks land at 9m,
+        # 19m and 35m: the 16m eu-west check is what pushes
+        # mitigation to 72m.
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(9, "us-east"), (19, "us-west"),
+             (35, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (6m)",
+             "fix confirmed in us-west (10m)",
+             "fix confirmed in eu-west (16m)"])
+        self.assertEqual(score.time_to_mitigate_min, 72)
+        self.assertEqual(score.time_to_resolve_min, 92)
+        # 100 - 0 - 0 - 28 (72m to mitigate past the 15m grace,
+        # halved) = 72 — eleven points below the 83 the
+        # 3m-default costs scored.
+        self.assertEqual(score.points, 72)
+        self.assertEqual(score.downtime_min, 72)
+        self.assertEqual(score.error_budget_burn_pct, 166.7)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 6m, us-west 10m, eu-west 16m, +32m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 6, "us-west": 10, "eu-west": 16})
+
+    def test_default_cost_run_scores_83(self):
+        default = replace(get("spot-instance-reclamation"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        # The 3m default in every region: checks at 6m, 9m and
+        # 12m for a 9m total, mitigation at 49m.
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 49)
+        self.assertEqual(result.score.time_to_resolve_min, 69)
+        self.assertEqual(result.score.points, 83)
+        self.assertEqual(result.score.error_budget_burn_pct, 113.4)
+
+    def test_what_if_turning_verification_on_costs_sixteen_points(self):
+        base = simulate(get("spot-instance-reclamation"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 72)
+        self.assertEqual(outcome.points_delta, -16)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("spot-instance-reclamation"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 37\nresolve 20\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("spot-instance-reclamation"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 72)
+        plain_drill = run_drill(
+            get("spot-instance-reclamation"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 37\nresolve 20\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("spot-instance-reclamation"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 88)
+
+    def test_template_round_trips_spot_instance_reclamation(self):
+        data = scenario_to_dict(
+            get("spot-instance-reclamation"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 6, "us-west": 10,
+                          "eu-west": 16})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"spot-instance-reclamation": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["spot-instance-reclamation"],
+                         get("spot-instance-reclamation"))
+
+    def test_shift_runs_spot_instance_reclamation_like_a_run(self):
+        # spot-instance-reclamation burns 92.6% of the
+        # budget and disk-full another 53.2%, so a shift that
+        # schedules it first runs disk-full too and skips
+        # latency-spike.
+        shift = simulate_shift(
+            [get("spot-instance-reclamation"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [88, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 145.8)
+        # Skipped incidents count as 0 in the shift mean:
+        # (88 + 96 + 0) / 3 = 61.3.
+        self.assertEqual(shift.shift_points, 61.3)
+        verified = simulate_shift(
+            [get("spot-instance-reclamation")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [72])
+        self.assertEqual(verified.total_burn_pct, 166.7)
+
+    def test_cli_runs_spot_instance_reclamation(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "spot-instance-reclamation"]), 0)
+        self.assertIn("88/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "spot-instance-reclamation",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     32m "
+            "(us-east 6m, us-west 10m, eu-west 16m)", out)
+        self.assertIn("72/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -16103,7 +16322,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.101.0", text)
+        self.assertIn("Generated by incident-lab 0.102.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -16306,7 +16525,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.101.0")
+                         "incident-lab 0.102.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -16967,7 +17186,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.101.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.102.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
