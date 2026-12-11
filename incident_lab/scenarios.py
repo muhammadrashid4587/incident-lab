@@ -4100,6 +4100,96 @@ SCENARIOS = {
             "shows the region healthy",
         ),
     ),
+    "metrics-cardinality-explosion": Scenario(
+        name="metrics-cardinality-explosion",
+        service="telemetry-metrics",
+        title="A deploy adds a user_id label to a checkout metric, so the series count explodes and the TSDB stops ingesting while every dashboard stays green",
+        severity="high",
+        description=(
+            "A deploy adds a user_id label to a checkout "
+            "metric, so every shopper becomes a new series "
+            "and the series count explodes from thousands to "
+            "millions — the TSDB cannot ingest the new "
+            "series fast enough, writes queue and time out, "
+            "and fresh metrics stop landing while the "
+            "dashboards keep showing the last good values "
+            "and every health check stays green. This is not "
+            "the dead pipeline of observability-outage, "
+            "where the metrics and logs pipeline is down and "
+            "nothing is collected at all — here the pipeline "
+            "is up and collecting, it is choking on the "
+            "series it is being asked to store; and it is "
+            "not the per-request leak of memory-leak, where "
+            "a deploy leaks memory on every request until "
+            "the pods OOM-kill and loop through restarts — "
+            "here the pods are healthy and answering fast, "
+            "the store is what grows without bound, one new "
+            "series per shopper; and it is not the late "
+            "drops of etl-watermark-stuck-late-drop, where a "
+            "frozen watermark discards events as too late — "
+            "here nothing is discarded as late, the metrics "
+            "never land because the TSDB cannot ingest them, "
+            "and the dashboards go stale because the queries "
+            "time out across millions of series. There is no "
+            "clean alert, because the alerts are built on "
+            "the same metrics that stopped landing, so "
+            "nothing fires, the dashboards show the last "
+            "good values, and the ingestion lag looks like a "
+            "slow afternoon until someone notices the "
+            "alerts have been silent for hours and a look at "
+            "the TSDB shows the series count climbing "
+            "without stopping; the team has to roll back the "
+            "label, drop the runaway series and let "
+            "ingestion catch up, because restarting the TSDB "
+            "changes nothing — the same millions of series "
+            "reload again — and waiting for the series to "
+            "age out leaves another day with no alerts. The "
+            "fix is only real once a canary metric lands and "
+            "is queryable in every region: the check takes "
+            "5m in us-east, 8m in us-west and 13m in eu-west, "
+            "where the TSDB holds the most series before a "
+            "query returns anything."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=34,
+        resolve_delay_min=18,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere: a
+        # canary metric has to land and be queryable region by
+        # region at the price each region's TSDB charges — 5m
+        # in us-east, 8m in us-west and 13m in eu-west, where
+        # the TSDB holds the most series before a query returns
+        # anything. The total is 26m, 17m more than the
+        # 3m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "Check the alerts, not the dashboards: the "
+            "dashboards show the last good values — the "
+            "alerts have been silent for hours because they "
+            "are built on the same metrics that stopped "
+            "landing.",
+            "Look at the series count, not the pods: the "
+            "pods are healthy and answering fast — the TSDB "
+            "series count is climbing without stopping, one "
+            "new series per shopper.",
+            "Roll back the user_id label and drop the runaway "
+            "series, then confirm a canary metric lands and "
+            "is queryable in every region before declaring "
+            "the incident mitigated; the eu-west TSDB holds "
+            "the most series.",
+        ),
+        impact_stages=(
+            "Fresh metrics stop landing while the dashboards "
+            "keep showing the last good values",
+            "Alerts stay silent for hours while the series "
+            "count climbs without stopping",
+            "A day with no alerts while every dashboard "
+            "shows the service healthy",
+        ),
+    ),
 }
 
 
