@@ -18629,6 +18629,234 @@ class TestTlsClientHelloFingerprintBlockScenario(unittest.TestCase):
         self.assertIn("83/100", out)
 
 
+class TestHttp2RapidResetMitigationScenario(unittest.TestCase):
+    """http2-rapid-reset-mitigation: attackers open
+    HTTP/2 streams and immediately cancel them with
+    RST_STREAM, so the checkout edge burns CPU on
+    stream churn for requests that never complete
+    while legitimate multiplexed checkouts queue and
+    the origin stays idle.
+
+    Distinct from retry-storm (our own client retries
+    completed requests; here hostile clients cancel
+    before completion), from rate-limiter-misfire (a
+    request limit set too low; here the missing limit
+    is resets per connection), from waf-rules-block
+    (a rule rejects visible requests; here only the
+    reset ratio condemns a connection) and from
+    connection-drain-failure (deploys reset in-flight
+    work; here clients reset their own streams).
+
+    The primary acks on time in 3m, mitigates in 22m
+    and scores 95, burning 57.9% of the monthly error
+    budget. Confirming a rapid-reset generator is
+    throttled with GOAWAY, a legitimate multiplexed
+    checkout with occasional cancellations completes
+    and HTTP/1.1 is unaffected in every region costs
+    21m: 4m in us-east, 6m in us-west and 11m in
+    eu-west, where the fleet carries the most
+    long-lived HTTP/2 connections to sample — so
+    mitigation lands at 46m and the score drops to
+    85, 6 points below the 91 the 3m-default costs
+    scored, and the burn reaches 106.5%.
+    """
+
+    def test_http2_rapid_reset_mitigation_scenario(self):
+        scenario = get("http2-rapid-reset-mitigation")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service,
+                         "checkout-edge")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 6,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 21)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_95(self):
+        result = simulate(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 25)
+        self.assertEqual(score.time_to_resolve_min, 36)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (3m ack inside 5m grace) - 5 (25m to
+        # mitigate past the 15m grace, halved) = 95.
+        self.assertEqual(score.points, 95)
+        self.assertEqual(score.downtime_min, 25)
+        self.assertEqual(score.error_budget_burn_pct, 57.9)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("http2-rapid-reset-mitigation")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_85(self):
+        result = simulate(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 21)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 6,
+                          "eu-west": 11})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (13, "us-west"),
+             (24, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (6m)",
+             "fix confirmed in eu-west (11m)"])
+        self.assertEqual(score.time_to_mitigate_min, 46)
+        self.assertEqual(score.time_to_resolve_min, 57)
+        # 100 - 0 - 0 - 15 (46m past 15m grace, halved) = 85.
+        self.assertEqual(score.points, 85)
+        self.assertEqual(score.downtime_min, 46)
+        self.assertEqual(score.error_budget_burn_pct, 106.5)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 6m, eu-west 11m, +21m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 6, "eu-west": 11})
+
+    def test_default_cost_run_scores_91(self):
+        default = replace(
+            get("http2-rapid-reset-mitigation"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 34)
+        self.assertEqual(result.score.time_to_resolve_min, 45)
+        self.assertEqual(result.score.points, 91)
+        self.assertEqual(result.score.error_budget_burn_pct, 78.7)
+
+    def test_what_if_turning_verification_on_costs_10_points(self):
+        base = simulate(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 85)
+        self.assertEqual(outcome.points_delta, -10)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 22\nresolve 11\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 85)
+        plain_drill = run_drill(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 22\nresolve 11\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("http2-rapid-reset-mitigation"),
+            DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 95)
+
+    def test_template_round_trips_http2_rapid_reset(self):
+        data = scenario_to_dict(
+            get("http2-rapid-reset-mitigation"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 6,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {
+                    "http2-rapid-reset-mitigation": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(
+            loaded["http2-rapid-reset-mitigation"],
+            get("http2-rapid-reset-mitigation"))
+
+    def test_shift_runs_http2_rapid_reset_like_a_run(self):
+        # Burns 57.9% and disk-full another 53.2% (111.1%
+        # total after rounding), so a shift scheduling it
+        # first runs disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("http2-rapid-reset-mitigation"),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [95, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 111.1)
+        self.assertEqual(shift.shift_points, 63.7)
+        verified = simulate_shift(
+            [get("http2-rapid-reset-mitigation")],
+            DEFAULT_POLICY, slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [85])
+        self.assertEqual(verified.total_burn_pct, 106.5)
+
+    def test_cli_runs_http2_rapid_reset_mitigation(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run",
+                      "http2-rapid-reset-mitigation"]), 0)
+        self.assertIn("95/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "http2-rapid-reset-mitigation",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     21m "
+            "(us-east 4m, us-west 6m, eu-west 11m)", out)
+        self.assertIn("85/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -19850,7 +20078,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.118.0", text)
+        self.assertIn("Generated by incident-lab 0.119.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -20053,7 +20281,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.118.0")
+                         "incident-lab 0.119.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -20714,7 +20942,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.118.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.119.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

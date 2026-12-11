@@ -5994,6 +5994,128 @@ SCENARIOS = {
             "users collide with the fingerprint block",
         ),
     ),
+    "http2-rapid-reset-mitigation": Scenario(
+        name="http2-rapid-reset-mitigation",
+        service="checkout-edge",
+        title="Attackers open HTTP/2 streams and immediately cancel them with RST_STREAM, so the checkout edge burns CPU allocating stream state for requests that never complete while legitimate multiplexed checkouts queue behind the churn",
+        severity="critical",
+        description=(
+            "Attackers exploit HTTP/2 stream cancellation at "
+            "the checkout edge: each connection opens streams "
+            "as fast as the negotiated concurrency limit "
+            "allows and immediately sends RST_STREAM for "
+            "every one, so the edge repeatedly allocates "
+            "stream state, decodes HPACK header blocks and "
+            "schedules work for requests the client has "
+            "already abandoned, then frees a slot for the "
+            "next stream on the same connection. Because "
+            "cancellation is a legitimate part of HTTP/2 — "
+            "browsers cancel streams when shoppers navigate "
+            "away or a page stops needing an asset — the "
+            "traffic looks protocol-valid, request logs fill "
+            "with resets instead of completed checkouts, "
+            "edge CPU saturates on churn rather than on "
+            "useful work, and legitimate multiplexed "
+            "checkouts sharing the fleet queue behind it "
+            "while the origin and database stay idle. This "
+            "is not retry-storm, where our own client "
+            "retries completed requests too aggressively — "
+            "here hostile clients cancel before completion "
+            "on purpose; it is not rate-limiter-misfire, "
+            "where a limit set too low rejects legitimate "
+            "requests — here the missing limit is on resets "
+            "per connection, not requests per minute; it is "
+            "not waf-rules-block, where a rule rejects "
+            "visible HTTP requests — here each stream is "
+            "individually valid and only the reset ratio "
+            "condemns the connection; and it is not "
+            "connection-drain-failure, where deploys reset "
+            "in-flight work — here clients reset their own "
+            "streams to exhaust the server. The team must "
+            "not block RST_STREAM outright, because "
+            "legitimate cancellation would break, nor raise "
+            "the concurrent-stream limit, because that "
+            "gives each connection more churn to burn, nor "
+            "rate-limit by source IP alone, because the "
+            "attack is distributed and shoppers share "
+            "carrier NAT, nor disable HTTP/2 everywhere as "
+            "the permanent answer; instead patch the edge "
+            "to cap resets per connection over a sliding "
+            "window and answer abusive connections with "
+            "GOAWAY, lower the concurrent-stream limit "
+            "while under attack, count reset ratio and "
+            "stream churn per connection as first-class "
+            "signals, shed connections whose completed-to-"
+            "reset ratio collapses, and protect capacity "
+            "for connections that finish requests. The "
+            "primary acks in 3m, on time against the "
+            "standard policy's 5m window, then caps resets "
+            "while the impact grows from edge CPU burning "
+            "on cancelled streams to legitimate checkouts "
+            "queueing behind connection churn to autoscaling "
+            "adding edge nodes that the reset flood simply "
+            "spreads across. The fix is only real once a "
+            "probe in every region proves both halves — a "
+            "rapid-reset generator is throttled and sent "
+            "GOAWAY without saturating the edge, a "
+            "legitimate multiplexed checkout that cancels "
+            "an occasional stream still completes, and "
+            "HTTP/1.1 checkout is unaffected — the check "
+            "takes 4m in us-east, 6m in us-west and 11m in "
+            "eu-west, where the edge fleet carries the most "
+            "long-lived HTTP/2 connections to sample."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=22,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show a rapid-reset generator is
+        # throttled and sent GOAWAY, a legitimate multiplexed
+        # checkout with an occasional cancellation still
+        # completes, and HTTP/1.1 is unaffected — 4m in
+        # us-east, 6m in us-west and 11m in eu-west, where
+        # the fleet carries the most long-lived HTTP/2
+        # connections to sample. The total is 21m, 12m more
+        # than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 6, "eu-west": 11,
+        },
+        hints=(
+            "If edge CPU saturates while the origin idles "
+            "and logs fill with resets instead of completed "
+            "requests, measure streams opened, completed "
+            "and reset per connection — a collapsing "
+            "completed-to-reset ratio is rapid reset, not "
+            "ordinary load.",
+            "Do not block RST_STREAM or raise the "
+            "concurrent-stream limit — cancellation is "
+            "legitimate and more concurrency means more "
+            "churn; cap resets per connection over a "
+            "window, GOAWAY abusive connections and lower "
+            "concurrency while under attack.",
+            "Shed by reset ratio rather than source IP, "
+            "then prove it per region — a rapid-reset "
+            "generator is throttled, a legitimate "
+            "multiplexed checkout with occasional "
+            "cancellations completes, HTTP/1.1 is "
+            "unaffected; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Attackers open HTTP/2 streams and immediately "
+            "cancel them with RST_STREAM, so the checkout "
+            "edge burns CPU allocating state for requests "
+            "that never complete",
+            "Legitimate multiplexed checkouts queue behind "
+            "the stream churn while the origin and database "
+            "stay idle and request logs fill with resets",
+            "Autoscaling adds edge nodes and the reset "
+            "flood spreads across them, so added capacity "
+            "is consumed by cancelled streams instead of "
+            "completed checkouts",
+        ),
+    ),
 }
 
 
