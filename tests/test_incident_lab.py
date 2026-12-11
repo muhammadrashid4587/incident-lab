@@ -17316,6 +17316,213 @@ class TestConnectionDrainFailureScenario(unittest.TestCase):
 
 
 
+class TestThreadPoolStarvationScenario(unittest.TestCase):
+    """thread-pool-starvation: a slow address-verification
+    vendor pins every checkout-api request thread, so even
+    cheap endpoints queue behind blocked workers while CPU
+    and the database stay idle.
+
+    Distinct from connection-pool-exhaustion (threads wait
+    for a database connection; here connections sit idle
+    and worker threads blocked on a socket are scarce),
+    from latency-spike (requests slow but still progress;
+    here concurrency collapses and queue wait dominates at
+    low CPU) and from db-lock-contention (writes queue
+    behind one lock while reads stay fast; here every
+    endpoint sharing the pool stalls together).
+
+    The primary acks on time in 4m, mitigates in 24m and
+    scores 94, burning 64.8% of the monthly error budget.
+    Confirming a saturation probe with the vendor delayed
+    completes a canary checkout through the fallback, a
+    cheap cart read answers inside its deadline and the
+    queue drains to zero in every region costs 20m: 3m in
+    us-east, 6m in us-west and 11m in eu-west, where the
+    vendor endpoint is slowest — so mitigation lands at
+    48m and the score drops to 84, 5 points below the 89
+    the 3m-default costs scored, and the burn reaches
+    111.1%.
+    """
+
+    def test_thread_pool_starvation_scenario(self):
+        scenario = get("thread-pool-starvation")
+        self.assertEqual(scenario.severity, "high")
+        self.assertEqual(scenario.service, "checkout-api")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 3, "us-west": 6,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 20)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_94(self):
+        result = simulate(
+            get("thread-pool-starvation"), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 28)
+        self.assertEqual(score.time_to_resolve_min, 40)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (4m ack inside 5m grace) - 6 (28m to
+        # mitigate past the 15m grace, halved) = 94.
+        self.assertEqual(score.points, 94)
+        self.assertEqual(score.downtime_min, 28)
+        self.assertEqual(score.error_budget_burn_pct, 64.8)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("thread-pool-starvation").impact_stages[:1]))
+
+    def test_verified_per_region_scores_84(self):
+        result = simulate(
+            get("thread-pool-starvation"), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 20)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 3, "us-west": 6,
+                          "eu-west": 11})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (13, "us-west"),
+             (24, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (3m)",
+             "fix confirmed in us-west (6m)",
+             "fix confirmed in eu-west (11m)"])
+        self.assertEqual(score.time_to_mitigate_min, 48)
+        self.assertEqual(score.time_to_resolve_min, 60)
+        # 100 - 0 - 0 - 16 (48m past 15m grace, halved) = 84.
+        self.assertEqual(score.points, 84)
+        self.assertEqual(score.downtime_min, 48)
+        self.assertEqual(score.error_budget_burn_pct, 111.1)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 3m, us-west 6m, eu-west 11m, +20m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]["verify_delay_min_by_region"],
+            {"us-east": 3, "us-west": 6, "eu-west": 11})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(
+            get("thread-pool-starvation"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 37)
+        self.assertEqual(result.score.time_to_resolve_min, 49)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 85.6)
+
+    def test_what_if_turning_verification_on_costs_10_points(self):
+        base = simulate(
+            get("thread-pool-starvation"), DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 84)
+        self.assertEqual(outcome.points_delta, -10)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("thread-pool-starvation"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 24\nresolve 12\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("thread-pool-starvation"), DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 84)
+        plain_drill = run_drill(
+            get("thread-pool-starvation"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 24\nresolve 12\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("thread-pool-starvation"), DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(), plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 94)
+
+    def test_template_round_trips_thread_pool_starvation(self):
+        data = scenario_to_dict(get("thread-pool-starvation"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 3, "us-west": 6,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"thread-pool-starvation": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["thread-pool-starvation"],
+                         get("thread-pool-starvation"))
+
+    def test_shift_runs_thread_pool_starvation_like_a_run(self):
+        # Burns 64.8% and disk-full another 53.2%, so a shift
+        # scheduling it first runs disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("thread-pool-starvation"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [94, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 118.1)
+        self.assertEqual(shift.shift_points, 63.3)
+        verified = simulate_shift(
+            [get("thread-pool-starvation")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [84])
+        self.assertEqual(verified.total_burn_pct, 111.1)
+
+    def test_cli_runs_thread_pool_starvation(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "thread-pool-starvation"]), 0)
+        self.assertIn("94/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "thread-pool-starvation",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     20m "
+            "(us-east 3m, us-west 6m, eu-west 11m)", out)
+        self.assertIn("84/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -18537,7 +18744,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.112.0", text)
+        self.assertIn("Generated by incident-lab 0.113.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -18740,7 +18947,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.112.0")
+                         "incident-lab 0.113.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -19401,7 +19608,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.112.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.113.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

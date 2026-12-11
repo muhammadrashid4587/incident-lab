@@ -5148,6 +5148,138 @@ SCENARIOS = {
             "dropping in-flight checkouts",
         ),
     ),
+    "thread-pool-starvation": Scenario(
+        name="thread-pool-starvation",
+        service="checkout-api",
+        title="A slow address-verification vendor pins every checkout-api request thread, so even cheap endpoints queue behind blocked workers while CPU and the database stay idle",
+        severity="high",
+        description=(
+            "A deploy moves checkout-api's "
+            "address-verification call inline onto the "
+            "same bounded request thread pool that "
+            "serves every other endpoint, with no "
+            "separate bulkhead, an effectively "
+            "unbounded queue in front of the pool and "
+            "a 30s client timeout on the vendor. When "
+            "the vendor's latency climbs from 200ms "
+            "to 20s without erroring, each checkout "
+            "holds a worker thread for the whole "
+            "wait, the pool pins at its maximum, and "
+            "new requests — including cart reads and "
+            "other endpoints that never call the "
+            "vendor — sit in the queue until their "
+            "own deadlines expire, while CPU is low, "
+            "the database connection pool is mostly "
+            "idle and the autoscaler, watching CPU, "
+            "sees nothing to scale. This is not "
+            "connection-pool-exhaustion, where threads "
+            "wait for a database connection and the "
+            "pool is the scarce resource — here "
+            "database connections sit idle and the "
+            "scarce resource is worker threads blocked "
+            "on a socket; it is not latency-spike, "
+            "where requests are slow but still "
+            "progress through the service — here "
+            "concurrency collapses, queue wait "
+            "dominates service time and throughput "
+            "falls toward zero at low CPU; and it is "
+            "not db-lock-contention, where writes "
+            "queue behind one lock while reads stay "
+            "fast — here every endpoint sharing the "
+            "pool stalls together, including ones "
+            "that never touch the database, and lock "
+            "metrics are clean. The team must not "
+            "simply enlarge the thread pool, because "
+            "more threads only pile more concurrent "
+            "calls onto the slow vendor and deepen "
+            "the queue behind them, nor restart the "
+            "whole fleet at once and replay the "
+            "queued backlog into fresh pools; instead "
+            "trip the circuit breaker on the vendor "
+            "call and fall back to accepting the "
+            "address unverified for later review, "
+            "shed non-critical traffic, then give "
+            "the vendor call its own small bulkhead "
+            "pool with a bounded queue, a short "
+            "timeout inside the request deadline and "
+            "a concurrency limit, and alert on active "
+            "threads pinned at maximum, queue depth "
+            "and queue wait, not just CPU and error "
+            "rate. The primary acks in 4m, on time "
+            "against the standard policy's 5m window, "
+            "then trips the breaker while the impact "
+            "grows from checkouts queueing behind "
+            "blocked threads to every endpoint on the "
+            "shared pool timing out to client retries "
+            "refilling the queue faster than the "
+            "vendor lets threads go. The fix is only "
+            "real once a saturation probe in every "
+            "region proves both halves — with the "
+            "vendor artificially delayed, a canary "
+            "checkout still completes through the "
+            "fallback and a cheap cart read answers "
+            "inside its deadline, while active "
+            "request threads stay below the pool "
+            "maximum and the request queue drains to "
+            "zero — the check takes 3m in us-east, "
+            "6m in us-west and 11m in eu-west, where "
+            "the vendor endpoint is slowest and the "
+            "queued backlog takes longest to drain."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a saturation probe with the vendor artificially
+        # delayed has to prove a canary checkout completes
+        # through the fallback and a cheap cart read answers
+        # inside its deadline while active threads stay below
+        # the pool maximum and the queue drains to zero — 3m
+        # in us-east, 6m in us-west and 11m in eu-west, where
+        # the vendor endpoint is slowest and the queued
+        # backlog largest. The total is 20m, 11m more than
+        # the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 6, "eu-west": 11,
+        },
+        hints=(
+            "If throughput collapses at low CPU with "
+            "active threads pinned at the pool "
+            "maximum and queue wait dominating, "
+            "suspect blocked workers, not load: "
+            "check thread dumps for threads parked "
+            "on the same downstream socket.",
+            "Do not just enlarge the thread pool — "
+            "more threads pile more calls onto the "
+            "slow dependency; trip its circuit "
+            "breaker, fall back, and shed "
+            "non-critical traffic first.",
+            "Give the slow call its own bulkhead "
+            "pool with a bounded queue, a short "
+            "timeout and a concurrency limit, alert "
+            "on queue depth and wait, then prove it "
+            "per region with the vendor delayed — "
+            "checkout completes via fallback, cheap "
+            "endpoints answer, queue drains to "
+            "zero; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Checkouts queue behind worker threads "
+            "blocked on the slow address-verification "
+            "vendor while CPU and the database stay "
+            "idle",
+            "Every endpoint sharing the request pool, "
+            "including cart reads that never call "
+            "the vendor, times out waiting for a "
+            "free thread",
+            "Client retries refill the unbounded "
+            "request queue faster than the vendor "
+            "releases threads, so the backlog grows "
+            "even as arrivals are shed",
+        ),
+    ),
 }
 
 
