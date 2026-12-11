@@ -6116,6 +6116,136 @@ SCENARIOS = {
             "completed checkouts",
         ),
     ),
+    "tls-alpn-negotiation-mismatch": Scenario(
+        name="tls-alpn-negotiation-mismatch",
+        service="checkout-edge",
+        title="An edge template sets ALPN to h2 only, so http/1.1-only checkout clients fail the TLS handshake with no_application_protocol before any HTTP request while browsers negotiate h2 and stay healthy",
+        severity="critical",
+        description=(
+            "A checkout-edge template intended to prefer "
+            "HTTP/2 sets the TLS ALPN protocol list to "
+            "h2 only instead of h2,http/1.1. ALPN is a "
+            "negotiation: the server may only select a "
+            "protocol the client offered, and this "
+            "listener requires ALPN, so partner point-"
+            "of-sale terminals, embedded payment "
+            "devices and older API clients that offer "
+            "only http/1.1 have no protocol in common "
+            "with the server and the handshake dies "
+            "with the fatal no_application_protocol "
+            "alert (120) before any HTTP request, "
+            "header, cookie or WAF rule exists. "
+            "Browsers and the synthetic checks offer h2 "
+            "first, negotiate it and check out normally, "
+            "so dashboards stay green while a whole "
+            "client cohort vanishes from HTTP logs and "
+            "support hears only that terminals cannot "
+            "connect. This is not "
+            "tls-client-hello-fingerprint-block, where "
+            "a deliberate bot-defense rule refuses one "
+            "fingerprint — here no rule fires, the two "
+            "sides simply share no application "
+            "protocol; it is not cert-expiry, where "
+            "clients reject the leaf certificate — here "
+            "the certificate is valid and never "
+            "reached as the deciding factor; it is not "
+            "mtls-ca-bundle-lag, where service-to-"
+            "service handshakes fail on a stale trust "
+            "bundle — here public clients fail on "
+            "protocol selection, not trust; and it is "
+            "not http2-rapid-reset-mitigation, where "
+            "negotiated HTTP/2 streams are cancelled "
+            "to burn edge CPU — here the affected "
+            "clients never get a connection at all. "
+            "The team must not tell terminal owners to "
+            "upgrade mid-incident, add a WAF or path "
+            "exception for requests that never exist, "
+            "disable ALPN or TLS, or force every "
+            "client onto h2; instead restore the "
+            "server list to h2,http/1.1 with server "
+            "preference so h2-capable clients still "
+            "negotiate h2 and http/1.1-only clients "
+            "negotiate http/1.1, audit every listener "
+            "and region for the same template, add a "
+            "config test asserting both protocols are "
+            "offered on public listeners, and alert on "
+            "no_application_protocol alerts and on the "
+            "negotiated-ALPN mix by client cohort so a "
+            "vanishing cohort pages before partners "
+            "do. The primary acks in 2m, on time "
+            "against the standard policy's 5m window, "
+            "then restores the list while the impact "
+            "grows from http/1.1-only handshakes "
+            "failing to that cohort vanishing from "
+            "HTTP logs while browsers stay green to "
+            "partner terminals queueing failed sales "
+            "at tills. The fix is only real once a "
+            "probe in every region proves both halves "
+            "— an http/1.1-only client completes the "
+            "handshake negotiated as http/1.1 and a "
+            "canary checkout, an h2 client still "
+            "negotiates h2 rather than being "
+            "downgraded, and a probe offering neither "
+            "protocol still fails cleanly with "
+            "no_application_protocol instead of "
+            "hanging — the check takes 5m in us-east, "
+            "7m in us-west and 12m in eu-west, where "
+            "the partner terminal estate is largest "
+            "and its client cohorts take longest to "
+            "sample representatively."
+        ),
+        ack_delay_min=(2,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show an http/1.1-only client
+        # negotiates http/1.1 and checks out, an h2 client
+        # still negotiates h2, and a probe offering neither
+        # fails cleanly — 5m in us-east, 7m in us-west and
+        # 12m in eu-west, where the partner terminal estate
+        # is largest. The total is 24m, 15m more than the
+        # 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If one client cohort vanishes from HTTP "
+            "logs while browsers and synthetics stay "
+            "green, look below HTTP: count TLS alerts "
+            "by type — a spike in "
+            "no_application_protocol (120) means the "
+            "ALPN lists share no protocol, not that "
+            "clients stopped trying.",
+            "Do not force h2, disable ALPN or add a "
+            "WAF exception for requests that never "
+            "exist — restore h2,http/1.1 with server "
+            "preference so each client negotiates the "
+            "best protocol it actually offered.",
+            "Prove both halves per region — an "
+            "http/1.1-only client negotiates http/1.1 "
+            "and checks out, an h2 client still "
+            "negotiates h2, and a probe offering "
+            "neither fails cleanly; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "An edge template sets ALPN to h2 only, "
+            "so http/1.1-only checkout clients fail "
+            "the TLS handshake with "
+            "no_application_protocol before any HTTP "
+            "request exists",
+            "That cohort vanishes from HTTP and WAF "
+            "logs while browsers negotiate h2 and "
+            "synthetic checks stay green, hiding the "
+            "failure from dashboards",
+            "Partner point-of-sale terminals queue "
+            "failed sales at tills and support "
+            "reports cluster on terminal estates "
+            "that cannot connect at all",
+        ),
+    ),
 }
 
 

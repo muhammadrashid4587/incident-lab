@@ -18857,6 +18857,233 @@ class TestHttp2RapidResetMitigationScenario(unittest.TestCase):
         self.assertIn("85/100", out)
 
 
+class TestTlsAlpnNegotiationMismatchScenario(
+        unittest.TestCase):
+    """tls-alpn-negotiation-mismatch: an edge template
+    sets ALPN to h2 only, so http/1.1-only checkout
+    clients fail the TLS handshake with
+    no_application_protocol before any HTTP request
+    while browsers negotiate h2 and stay healthy.
+
+    Distinct from tls-client-hello-fingerprint-block
+    (a deliberate rule refuses one fingerprint; here
+    no rule fires, the lists share no protocol), from
+    cert-expiry (clients reject the leaf; here the
+    certificate is valid), from mtls-ca-bundle-lag
+    (service-to-service trust fails; here public
+    clients fail protocol selection) and from
+    http2-rapid-reset-mitigation (negotiated streams
+    are cancelled; here clients never connect).
+
+    The primary acks on time in 2m, mitigates in 26m
+    and scores 94, burning 64.8% of the monthly error
+    budget. Confirming an http/1.1-only client
+    negotiates http/1.1 and checks out, an h2 client
+    still negotiates h2 and a probe offering neither
+    fails cleanly in every region costs 24m: 5m in
+    us-east, 7m in us-west and 12m in eu-west, where
+    the partner terminal estate is largest — so
+    mitigation lands at 52m and the score drops to
+    82, 7 points below the 89 the 3m-default costs
+    scored, and the burn reaches 120.4%.
+    """
+
+    def test_tls_alpn_negotiation_mismatch_scenario(self):
+        scenario = get("tls-alpn-negotiation-mismatch")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service,
+                         "checkout-edge")
+        self.assertEqual(scenario.ack_delay_min, (2,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 24)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_94(self):
+        result = simulate(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 2)
+        self.assertEqual(score.time_to_mitigate_min, 28)
+        self.assertEqual(score.time_to_resolve_min, 41)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (2m ack inside 5m grace) - 6 (28m to
+        # mitigate past the 15m grace, halved) = 94.
+        self.assertEqual(score.points, 94)
+        self.assertEqual(score.downtime_min, 28)
+        self.assertEqual(score.error_budget_burn_pct, 64.8)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("tls-alpn-negotiation-mismatch")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_82(self):
+        result = simulate(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 24)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 12})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (14, "us-west"),
+             (26, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (5m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 52)
+        self.assertEqual(score.time_to_resolve_min, 65)
+        # 100 - 0 - 0 - 18 (52m past 15m grace, halved) = 82.
+        self.assertEqual(score.points, 82)
+        self.assertEqual(score.downtime_min, 52)
+        self.assertEqual(score.error_budget_burn_pct, 120.4)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 5m, us-west 7m, eu-west 12m, +24m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 5, "us-west": 7, "eu-west": 12})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(
+            get("tls-alpn-negotiation-mismatch"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(5, "us-east"), (8, "us-west"),
+             (11, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 37)
+        self.assertEqual(result.score.time_to_resolve_min, 50)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 85.6)
+
+    def test_what_if_turning_verification_on_costs_12_points(self):
+        base = simulate(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 82)
+        self.assertEqual(outcome.points_delta, -12)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 2\nmitigate 26\nresolve 13\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 82)
+        plain_drill = run_drill(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 2\nmitigate 26\nresolve 13\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("tls-alpn-negotiation-mismatch"),
+            DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 94)
+
+    def test_template_round_trips_tls_alpn(self):
+        data = scenario_to_dict(
+            get("tls-alpn-negotiation-mismatch"))
+        self.assertEqual(data["ack_delay_min"], [2])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {
+                    "tls-alpn-negotiation-mismatch": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(
+            loaded["tls-alpn-negotiation-mismatch"],
+            get("tls-alpn-negotiation-mismatch"))
+
+    def test_shift_runs_tls_alpn_like_a_run(self):
+        # Burns 64.8% and disk-full another 53.2% (118.1%
+        # total after rounding), so a shift scheduling it
+        # first runs disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("tls-alpn-negotiation-mismatch"),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [94, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 118.1)
+        self.assertEqual(shift.shift_points, 63.3)
+        verified = simulate_shift(
+            [get("tls-alpn-negotiation-mismatch")],
+            DEFAULT_POLICY, slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [82])
+        self.assertEqual(verified.total_burn_pct, 120.4)
+
+    def test_cli_runs_tls_alpn_negotiation_mismatch(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run",
+                      "tls-alpn-negotiation-mismatch"]), 0)
+        self.assertIn("94/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "tls-alpn-negotiation-mismatch",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     24m "
+            "(us-east 5m, us-west 7m, eu-west 12m)", out)
+        self.assertIn("82/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -20078,7 +20305,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.119.0", text)
+        self.assertIn("Generated by incident-lab 0.120.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -20281,7 +20508,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.119.0")
+                         "incident-lab 0.120.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -20942,7 +21169,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.119.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.120.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
