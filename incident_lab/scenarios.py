@@ -5883,6 +5883,117 @@ SCENARIOS = {
             "handshakes in a surge the edge fleet has to absorb",
         ),
     ),
+    "tls-client-hello-fingerprint-block": Scenario(
+        name="tls-client-hello-fingerprint-block",
+        service="checkout-edge",
+        title="A bot-defense rule hard-blocks one TLS ClientHello fingerprint that the updated checkout app now shares with a credential-stuffing tool, so legitimate app users are reset during the handshake before any HTTP request exists, while desktop browsers and synthetic checks stay healthy",
+        severity="critical",
+        description=(
+            "Security adds a hard block at the checkout edge for "
+            "the JA3/JA4 ClientHello fingerprint of a "
+            "credential-stuffing tool, and it works — until the "
+            "checkout mobile app ships a TLS library update whose "
+            "default cipher, extension and supported-group lists "
+            "produce the same fingerprint, because a fingerprint "
+            "describes a TLS stack's defaults, not an identity, "
+            "and unrelated clients built on the same stack "
+            "collide. Now every updated app user is reset during "
+            "the TLS handshake, before any HTTP request, header, "
+            "cookie or WAF rule exists to inspect, so the WAF and "
+            "application logs simply show app traffic vanishing "
+            "while desktop browsers, whose fingerprints differ, "
+            "check out normally and the synthetic checks, which "
+            "run a desktop browser fingerprint, stay green. "
+            "This is not waf-rules-block, where a WAF rule "
+            "rejects legitimate HTTP requests that reached the "
+            "edge and are visible in its logs — here no request "
+            "ever exists to allowlist; it is not cert-expiry, "
+            "where the leaf certificate lapses and every client "
+            "fails validation — here the certificate is valid "
+            "and only one fingerprint is refused; it is not "
+            "mtls-ca-bundle-lag, where service-to-service "
+            "handshakes fail on a stale trust bundle — here "
+            "public app handshakes fail on a deliberate block; "
+            "and it is not tls-session-ticket-key-staleness, "
+            "where handshakes succeed too well — here they are "
+            "killed too early. The team must not add a WAF or "
+            "path exception, because blocked clients never send "
+            "HTTP, nor allowlist source IPs, because app users "
+            "sit behind carrier NAT shared with the bots, nor "
+            "disable bot defense entirely and reopen credential "
+            "stuffing; instead demote the fingerprint from a "
+            "hard block to one signal in a composite decision "
+            "(app attestation, account and device history, "
+            "HTTP/2 and header behaviour, request velocity), "
+            "challenge or step up only the sessions the other "
+            "signals condemn, put new fingerprint blocks in "
+            "log-only mode first with an alert on the share of "
+            "known app versions they would hit, and track "
+            "handshake resets by fingerprint and app version so "
+            "a collision pages before users do. The primary "
+            "acks in 4m, on time against the standard policy's "
+            "5m window, then demotes the block while the impact "
+            "grows from updated-app handshakes being reset to "
+            "app checkout traffic vanishing from HTTP logs while "
+            "desktop stays green to support reports clustering "
+            "on the new app version as the update rolls out. "
+            "The fix is only real once a probe in every region "
+            "proves both halves — the updated app's fingerprint "
+            "completes a handshake and a canary checkout, a "
+            "known bot sample with the same fingerprint but no "
+            "attestation is still challenged, and desktop "
+            "checkout is unaffected — the check takes 3m in "
+            "us-east, 7m in us-west and 12m in eu-west, where "
+            "the app-version mix behind carrier NAT takes "
+            "longest to sample representatively."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show the updated app's fingerprint
+        # completes a handshake and a canary checkout, a bot
+        # sample sharing it is still challenged, and desktop
+        # checkout is unaffected — 3m in us-east, 7m in
+        # us-west and 12m in eu-west, where the app-version
+        # mix behind carrier NAT takes longest to sample.
+        # The total is 22m, 13m more than the 9m
+        # default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If app traffic vanishes from HTTP logs while "
+            "desktop and synthetics stay green, look below "
+            "HTTP: check handshake resets by ClientHello "
+            "fingerprint and app version — a blocked "
+            "fingerprint leaves no request to inspect.",
+            "Do not add a WAF exception or allowlist IPs — "
+            "blocked clients never send HTTP and app users "
+            "share carrier NAT with bots; demote the "
+            "fingerprint to one signal and challenge on "
+            "attestation, device and behaviour instead.",
+            "Put new fingerprint blocks in log-only mode "
+            "first and alert on known app versions they "
+            "would hit, then prove it per region — updated "
+            "app checks out, unattested bot sample still "
+            "challenged, desktop unaffected; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "Updated checkout app users are reset during the "
+            "TLS handshake because their new ClientHello "
+            "fingerprint matches a blocked bot fingerprint",
+            "App checkout traffic vanishes from HTTP and WAF "
+            "logs while desktop browsers and synthetic checks "
+            "stay green, hiding the failure from dashboards",
+            "Support reports cluster on the new app version "
+            "as the update rolls out and more legitimate "
+            "users collide with the fingerprint block",
+        ),
+    ),
 }
 
 
