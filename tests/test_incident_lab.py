@@ -20438,6 +20438,217 @@ class TestTlsCertificateTransparencySctFailureScenario(
             "(us-east 4m, us-west 7m, eu-west 13m)", out)
         self.assertIn("82/100", out)
 
+
+class TestDnsCaaIssuanceBlockScenario(unittest.TestCase):
+    """dns-caa-issuance-block: checkout certificate renewal
+    is refused because the DNS CAA record authorizes only
+    the previous CA, so the new CA cannot issue while the
+    current certificate runs into expiry and synthetics on
+    the old certificate stay green.
+
+    Distinct from cert-expiry (nobody renewed in time; here
+    renewal ran on schedule and was refused by policy in
+    DNS), from tls-certificate-transparency-sct-failure (a
+    certificate was issued but its transparency proof was
+    short; here no certificate is issued at all) and from
+    dnssec-signature-expiry (validating resolvers reject
+    signed answers; here the CAA answer validates fine and
+    says no).
+
+    The primary acks on time in 3m, mitigates in 26m
+    and scores 93, burning 67.1% of the monthly error
+    budget. Confirming that the CAA answer authorizes the
+    new CA for issue and issuewild, a staging issuance and
+    a checkout on the new certificate succeed, and an
+    unauthorized CA is still refused, in every region
+    costs 25m: 5m in us-east, 7m in us-west and 13m in
+    eu-west, where resolvers hold the old CAA answer
+    longest — so mitigation lands at 54m and the score
+    drops to 81, 8 points below the 89 the 3m-default
+    costs scored, and the burn reaches 125.0%.
+    """
+
+    def test_dns_caa_issuance_block(self):
+        scenario = get("dns-caa-issuance-block")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-edge-dns")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 13})
+        self.assertEqual(scenario.verify_delay_min_total(), 25)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_93(self):
+        result = simulate(get("dns-caa-issuance-block"),
+                          DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 29)
+        self.assertEqual(score.time_to_resolve_min, 42)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (3m ack inside 5m grace) - 7 (29m to
+        # mitigate past the 15m grace, halved) = 93.
+        self.assertEqual(score.points, 93)
+        self.assertEqual(score.downtime_min, 29)
+        self.assertEqual(score.error_budget_burn_pct, 67.1)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("dns-caa-issuance-block")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_81(self):
+        result = simulate(get("dns-caa-issuance-block"),
+                          DEFAULT_POLICY,
+                          purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 25)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 13})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(8, "us-east"), (15, "us-west"),
+             (28, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (5m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (13m)"])
+        self.assertEqual(score.time_to_mitigate_min, 54)
+        self.assertEqual(score.time_to_resolve_min, 67)
+        # 100 - 0 - 0 - 19 (54m past 15m grace, halved) = 81.
+        self.assertEqual(score.points, 81)
+        self.assertEqual(score.downtime_min, 54)
+        self.assertEqual(score.error_budget_burn_pct, 125.0)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 5m, us-west 7m, eu-west 13m, +25m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 5, "us-west": 7, "eu-west": 13})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(get("dns-caa-issuance-block"),
+                          verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 38)
+        self.assertEqual(result.score.time_to_resolve_min, 51)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 88.0)
+
+    def test_what_if_turning_verification_on_costs_12_points(self):
+        base = simulate(get("dns-caa-issuance-block"),
+                        DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 81)
+        self.assertEqual(outcome.points_delta, -12)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("dns-caa-issuance-block"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 26\nresolve 13\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(get("dns-caa-issuance-block"),
+                       DEFAULT_POLICY,
+                       purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 81)
+        plain_drill = run_drill(
+            get("dns-caa-issuance-block"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 26\nresolve 13\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get("dns-caa-issuance-block"),
+                             DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 93)
+
+    def test_template_round_trips_caa_block(self):
+        data = scenario_to_dict(get("dns-caa-issuance-block"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 13})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {"dns-caa-issuance-block": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded["dns-caa-issuance-block"],
+                         get("dns-caa-issuance-block"))
+
+    def test_shift_runs_caa_block_like_a_run(self):
+        # Burns 67.1% and disk-full another 53.2% (120.4%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("dns-caa-issuance-block"), get("disk-full"),
+             get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [93, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 120.4)
+        self.assertEqual(shift.shift_points, 63.0)
+        verified = simulate_shift(
+            [get("dns-caa-issuance-block")], DEFAULT_POLICY,
+            slo_percent=99.9, purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [81])
+        self.assertEqual(verified.total_burn_pct, 125.0)
+
+    def test_cli_runs_dns_caa_issuance_block(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(
+                main(["run", "dns-caa-issuance-block"]), 0)
+        self.assertIn("93/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "dns-caa-issuance-block",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     25m "
+            "(us-east 5m, us-west 7m, eu-west 13m)", out)
+        self.assertIn("81/100", out)
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -21659,7 +21870,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.126.0", text)
+        self.assertIn("Generated by incident-lab 0.127.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -21862,7 +22073,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.126.0")
+                         "incident-lab 0.127.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -22523,7 +22734,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.126.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.127.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

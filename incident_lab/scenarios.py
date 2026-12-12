@@ -7016,6 +7016,129 @@ SCENARIOS = {
             "and the origin is healthy",
         ),
     ),
+    "dns-caa-issuance-block": Scenario(
+        name="dns-caa-issuance-block",
+        service="checkout-edge-dns",
+        title="Checkout certificate renewal is refused because the DNS CAA record authorizes only the previous CA, so the new CA cannot issue while the current certificate runs into expiry and synthetics on the old certificate stay green",
+        severity="critical",
+        description=(
+            "Checkout's certificate renewal has been "
+            "moved to a new certificate authority, but "
+            "the DNS CAA records inherited from the "
+            "parent zone still carry an issue property "
+            "naming only the previous CA's issuer "
+            "domain, and an issuewild property that "
+            "does not name the new CA either. Before "
+            "issuing, a CA must check CAA by climbing "
+            "from the requested hostname toward the "
+            "zone apex, and because a relevant issue "
+            "record exists that does not authorize it, "
+            "the new CA correctly refuses to issue the "
+            "renewal. The automation retries the same "
+            "order and reports a generic issuance "
+            "failure, while the currently deployed "
+            "certificate keeps serving, so DNS checks, "
+            "TLS synthetics and checkout probes stay "
+            "green until the eu-west pool's shorter-"
+            "lived certificate reaches expiry and "
+            "shoppers there start failing the "
+            "handshake. This is not cert-expiry, where "
+            "nobody renewed in time — here renewal ran "
+            "on schedule and was refused by policy in "
+            "DNS; it is not "
+            "tls-certificate-transparency-sct-failure, "
+            "where a certificate was issued but its "
+            "transparency proof was short — here no "
+            "certificate is issued at all; and it is "
+            "not dnssec-signature-expiry, where "
+            "validating resolvers reject signed "
+            "answers — here the CAA answer validates "
+            "fine and says no. The team must not "
+            "delete every CAA record permanently and "
+            "give up the mis-issuance protection CAA "
+            "exists for, nor tell shoppers to bypass "
+            "certificate warnings once expiry lands, "
+            "nor frantically move every hostname back "
+            "to the old CA without checking which "
+            "other renewals depend on the record; "
+            "instead add the new CA's exact issuer "
+            "domain to issue (and issuewild, because "
+            "the regional pools use a wildcard), keep "
+            "the previous CA authorized during the "
+            "transition, confirm the change on the "
+            "authoritative servers and through public "
+            "resolvers, re-run issuance, and add a "
+            "preflight that compares the CAA records "
+            "against the CA's published issuer domain "
+            "and alerts on renewal failure weeks "
+            "before expiry rather than hours. The "
+            "primary acks in 3m, on time against the "
+            "standard policy's 5m window, then corrects "
+            "CAA and reissues while the impact grows "
+            "from renewal being refused to the eu-west "
+            "certificate expiring to shoppers there "
+            "unable to pay while other regions mask "
+            "the outage. The fix is only real once a "
+            "probe in every region proves both halves "
+            "— the CAA answer authorizes the new CA "
+            "for both issue and issuewild, a test "
+            "issuance for a staging hostname succeeds "
+            "and a checkout completes on the new "
+            "certificate, and an unauthorized CA is "
+            "still refused rather than waved through "
+            "— the check takes 5m in us-east, 7m in "
+            "us-west and 13m in eu-west, where the "
+            "parent-zone change has to be proven "
+            "through the resolvers holding the old "
+            "CAA answer longest on its TTL."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to read the CAA answer, show issue and
+        # issuewild authorize the new CA, complete a staging
+        # issuance and a checkout on the new certificate, and
+        # show an unauthorized CA is still refused — 5m in
+        # us-east, 7m in us-west and 13m in eu-west, where
+        # resolvers hold the old CAA answer longest. The
+        # total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 7, "eu-west": 13,
+        },
+        hints=(
+            "If a CA refuses issuance while DNS and "
+            "the old certificate look healthy, read "
+            "the CAA records the CA reads: climb from "
+            "the hostname to the apex and check issue "
+            "and issuewild against the CA's exact "
+            "issuer domain, not its brand name.",
+            "Do not delete CAA wholesale — add the "
+            "new CA alongside the previous one during "
+            "the transition, confirm the answer on "
+            "authoritative servers and public "
+            "resolvers, then re-run issuance.",
+            "Prove both halves per region — the new "
+            "CA can issue and checkout completes on "
+            "the new certificate, and an unauthorized "
+            "CA is still refused; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The new CA refuses checkout certificate "
+            "renewal because the inherited CAA issue "
+            "and issuewild records authorize only the "
+            "previous CA",
+            "Retries keep failing while the deployed "
+            "certificate still serves, so DNS and TLS "
+            "synthetics stay green as expiry closes in",
+            "The eu-west pool's certificate expires "
+            "and shoppers there cannot complete the "
+            "handshake while other regions still check "
+            "out",
+        ),
+    ),
 }
 
 
