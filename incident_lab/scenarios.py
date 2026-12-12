@@ -6891,6 +6891,131 @@ SCENARIOS = {
             "and the new edge is healthy",
         ),
     ),
+    "tls-certificate-transparency-sct-failure": Scenario(
+        name="tls-certificate-transparency-sct-failure",
+        service="checkout-edge",
+        title="Checkout's renewed certificate is valid but carries only one embedded Signed Certificate Timestamp after the second CT log submission timed out, so Chrome's Certificate Transparency policy rejects the handshake while curl synthetics and non-enforcing clients stay green",
+        severity="critical",
+        description=(
+            "Checkout's leaf certificate is renewed on "
+            "schedule and the chain, validity dates, "
+            "hostname and OCSP status are all correct. "
+            "During issuance the precertificate is "
+            "submitted to two Certificate Transparency "
+            "logs, but the submission to the second log "
+            "times out and the renewal automation treats "
+            "the missing Signed Certificate Timestamp "
+            "(SCT) as a warning instead of a failure, so "
+            "the deployed certificate carries only one "
+            "embedded SCT. Chrome's CT policy requires "
+            "qualifying SCTs from more than one qualified "
+            "log operator for a publicly trusted "
+            "certificate, so Chrome and Chromium-based "
+            "checkout WebViews reject the handshake with "
+            "a certificate-transparency error before any "
+            "HTTP request exists. Curl and OpenSSL "
+            "synthetic checks, which validate the chain "
+            "but do not enforce CT, clients without CT "
+            "enforcement and existing connections all "
+            "stay green, so certificate dashboards insist "
+            "the renewal succeeded while a growing share "
+            "of shoppers cannot connect at all. This is "
+            "not cert-expiry, where the leaf itself has "
+            "expired — here the leaf is fresh and valid "
+            "and only the transparency proof is "
+            "insufficient; it is not "
+            "tls-ocsp-stapling-failure, where the stapled "
+            "proof of non-revocation is stale and for "
+            "the wrong serial — here revocation status "
+            "is fine and the SCT count is short; and it "
+            "is not mtls-ca-bundle-lag, where "
+            "service-to-service client certificates fail "
+            "trust — here public browsers reject the "
+            "server's certificate. The team must not "
+            "tell users to bypass certificate warnings, "
+            "nor disable CT enforcement in the checkout "
+            "app, nor roll back to the previous "
+            "certificate and ride it into expiry; "
+            "instead reissue the certificate with "
+            "embedded SCTs from at least two qualified "
+            "logs run by distinct operators, make the "
+            "renewal pipeline fail closed when any "
+            "required log submission fails, validate "
+            "SCT count, log qualification, signatures "
+            "and timestamps before deployment, and "
+            "alert when a served certificate's SCTs stop "
+            "meeting policy. The primary acks in 3m, on "
+            "time against the standard policy's 5m "
+            "window, then reissues and redeploys while "
+            "the impact grows from Chrome rejecting the "
+            "single-SCT certificate to browser and "
+            "WebView checkouts failing at the handshake "
+            "to shoppers unable to pay while synthetics "
+            "mask the outage. The fix is only real once "
+            "a probe in every region proves both halves "
+            "— a CT-enforcing Chrome client completes a "
+            "checkout and the certificate it receives "
+            "carries qualifying SCTs from at least two "
+            "distinct qualified log operators, and a "
+            "deliberately single-SCT certificate in "
+            "staging is still rejected rather than "
+            "waved through — the check takes 4m in "
+            "us-east, 7m in us-west and 13m in eu-west, "
+            "where the reissued certificate has to be "
+            "proven on every data-residency edge pool "
+            "before enforcing clients can be trusted to "
+            "connect."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=25,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to complete a checkout as a
+        # CT-enforcing Chrome client, show the served
+        # certificate carries qualifying SCTs from at
+        # least two distinct qualified log operators, and
+        # show a single-SCT certificate is still rejected
+        # — 4m in us-east, 7m in us-west and 13m in
+        # eu-west, where every data-residency edge pool
+        # must be proven. The total is 24m, 15m more
+        # than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 13,
+        },
+        hints=(
+            "If Chrome rejects the handshake while curl "
+            "synthetics stay green, inspect the SCTs "
+            "themselves: count the embedded Signed "
+            "Certificate Timestamps and check which "
+            "qualified log operators issued them, not "
+            "just the chain and expiry.",
+            "Do not disable CT enforcement or ride the "
+            "old certificate into expiry — reissue with "
+            "embedded SCTs from at least two qualified "
+            "logs run by distinct operators, and make "
+            "renewal fail closed when a required log "
+            "submission fails.",
+            "Prove both halves per region — a "
+            "CT-enforcing Chrome client checks out with "
+            "qualifying SCTs from distinct operators, "
+            "and a single-SCT certificate is still "
+            "rejected; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Checkout's renewed certificate carries only "
+            "one embedded SCT, so Chrome's Certificate "
+            "Transparency policy rejects the handshake",
+            "Browser and WebView checkouts fail before "
+            "any HTTP request while curl synthetics, "
+            "non-enforcing clients and existing "
+            "connections stay green",
+            "Shoppers on enforcing clients cannot pay "
+            "even though the leaf certificate is valid "
+            "and the origin is healthy",
+        ),
+    ),
 }
 
 
