@@ -6645,6 +6645,120 @@ SCENARIOS = {
             "correctly when queried directly",
         ),
     ),
+    "tls-ocsp-stapling-failure": Scenario(
+        name="tls-ocsp-stapling-failure",
+        service="checkout-edge",
+        title="Checkout's renewed certificate carries the OCSP Must-Staple extension but the edge staple cache is keyed by hostname, so it staples the previous certificate's expired OCSP response and strict clients reject the handshake while soft-fail browsers and synthetics stay green",
+        severity="critical",
+        description=(
+            "Checkout's leaf certificate is renewed on "
+            "schedule and carries the OCSP Must-Staple "
+            "extension, which tells clients a valid stapled "
+            "OCSP response is mandatory, not optional. The "
+            "edge's staple fetcher caches responses by "
+            "hostname rather than by certificate serial, so "
+            "after the renewal every node keeps stapling the "
+            "previous certificate's OCSP response: its "
+            "certID serial no longer matches the leaf being "
+            "served, and its nextUpdate has passed. Clients "
+            "that enforce Must-Staple — the checkout app and "
+            "partner terminals — hard-fail the handshake "
+            "before any HTTP request exists, while browsers "
+            "that soft-fail revocation checking, existing "
+            "connections and synthetic checks that never "
+            "send a status_request extension all stay green, "
+            "so the edge looks healthy while a growing share "
+            "of shoppers cannot connect at all. This is not "
+            "cert-expiry, where the leaf itself has expired "
+            "— here the leaf is fresh and valid and only the "
+            "stapled proof of non-revocation is stale and "
+            "for the wrong serial; it is not "
+            "mtls-ca-bundle-lag, where service-to-service "
+            "client certificates fail trust — here public "
+            "clients reject the server's handshake; and it "
+            "is not dnssec-signature-expiry, where signed "
+            "DNS answers are rejected — here DNS resolves "
+            "fine and the TLS handshake dies. The team must "
+            "not tell users to bypass certificate warnings, "
+            "nor keep serving the stale staple hoping every "
+            "client soft-fails, nor strip Must-Staple from "
+            "future certificates and give up the revocation "
+            "guarantee it was added for; instead key the "
+            "staple cache by issuer and certificate serial, "
+            "fetch a fresh response for the renewed leaf "
+            "from the responder named in its AIA extension, "
+            "refresh at half the response's validity rather "
+            "than at nextUpdate, and alert on staple age and "
+            "fetch failures well before expiry. The primary "
+            "acks in 3m, on time against the standard "
+            "policy's 5m window, then flushes the "
+            "hostname-keyed staple cache and refetches per "
+            "serial while the impact grows from strict "
+            "clients rejecting the mismatched staple to "
+            "app and partner checkouts failing at the "
+            "handshake to shoppers unable to pay while "
+            "soft-fail traffic masks the outage. The fix is "
+            "only real once a probe in every region proves "
+            "both halves — a Must-Staple-enforcing client "
+            "completes a checkout and the stapled response "
+            "it receives matches the served leaf's serial "
+            "with a nextUpdate safely in the future, and a "
+            "deliberately stale or serial-mismatched staple "
+            "in staging is still rejected rather than "
+            "waved through — the check takes 4m in us-east, "
+            "8m in us-west and 13m in eu-west, where the "
+            "staple has to be proven fresh on every "
+            "data-residency edge pool before strict clients "
+            "can be trusted to connect."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to complete a checkout as a
+        # Must-Staple-enforcing client, show the stapled
+        # OCSP response matches the leaf serial with a
+        # fresh nextUpdate, and show a stale or mismatched
+        # staple is still rejected — 4m in us-east, 8m in
+        # us-west and 13m in eu-west, where every
+        # data-residency edge pool must be proven. The
+        # total is 25m, 16m more than the 9m default-cost
+        # total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If strict clients hard-fail the handshake while "
+            "soft-fail browsers and synthetics stay green, "
+            "inspect the stapled OCSP response itself: "
+            "check its certID serial against the served "
+            "leaf and its nextUpdate against the clock.",
+            "Do not serve the stale staple or strip "
+            "Must-Staple — key the staple cache by issuer "
+            "and serial, fetch fresh from the leaf's AIA "
+            "responder, refresh at half validity and alert "
+            "on staple age.",
+            "Prove both halves per region — a "
+            "Must-Staple-enforcing client checks out with a "
+            "serial-matching fresh staple, and a stale or "
+            "mismatched staple is still rejected; eu-west "
+            "is slowest.",
+        ),
+        impact_stages=(
+            "The edge staples the previous certificate's "
+            "expired OCSP response to a Must-Staple leaf, "
+            "so strict clients reject the handshake",
+            "Checkout app and partner terminal connections "
+            "fail before any HTTP request while soft-fail "
+            "browsers, existing connections and synthetics "
+            "stay green",
+            "Shoppers on enforcing clients cannot pay even "
+            "though the leaf certificate is fresh and the "
+            "origin is healthy",
+        ),
+    ),
 }
 
 
