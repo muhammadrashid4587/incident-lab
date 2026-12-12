@@ -6524,6 +6524,127 @@ SCENARIOS = {
             "numbers with a single genuine checkout",
         ),
     ),
+    "dns-over-https-resolver-fallback": Scenario(
+        name="dns-over-https-resolver-fallback",
+        service="checkout-dns-resolver",
+        title="Checkout's DNS-over-HTTPS resolver is configured strict with a single provider endpoint and no fallback, so when that endpoint becomes unreachable every fresh lookup fails even though the trusted system resolver and authoritative DNS stay healthy",
+        severity="critical",
+        description=(
+            "A checkout egress change moves dependency lookups "
+            "to DNS-over-HTTPS (DoH) for privacy, but "
+            "configures it in strict mode against one provider "
+            "endpoint with fallback disabled, on the theory "
+            "that silently downgrading to plaintext DNS would "
+            "leak query names. When a provider anycast incident "
+            "— compounded by an egress firewall rule that only "
+            "allows TCP 443 to that one endpoint — makes the "
+            "DoH endpoint unreachable, the stub resolver does "
+            "not fall back at all: every fresh lookup for the "
+            "payment processor, inventory and fraud-check "
+            "hostnames times out or returns SERVFAIL, so new "
+            "checkout connections cannot even start. "
+            "Connections already open and answers still in "
+            "cache keep working, IP-literal health checks stay "
+            "green, and both the trusted system resolver and "
+            "authoritative DNS answer correctly when queried "
+            "directly, so dashboards that probe DNS the old way "
+            "insist name resolution is fine while shoppers "
+            "cannot check out. This is not dns-outage, where "
+            "resolution itself is failing — here a healthy "
+            "trusted resolver sits unused behind a strict-mode "
+            "client; it is not dns-cache-poisoning, where "
+            "answers come back successfully but wrong — here no "
+            "answer comes back at all; it is not "
+            "dnssec-signature-expiry, where validating resolvers "
+            "reject signed answers — here no query reaches a "
+            "validating resolver; and it is not "
+            "dns-stale-record-migration, where a stale record points at a "
+            "decommissioned origin — here the records are "
+            "current and unreachable. The team must not fix "
+            "this by hardcoding dependency IP addresses, which "
+            "breaks rotation and TLS name checking, nor by "
+            "falling back to an arbitrary public plaintext "
+            "resolver, which leaks query names and bypasses "
+            "split-horizon internal names, nor by disabling DoH "
+            "permanently and losing the privacy it was added "
+            "for; instead configure a second DoH endpoint from "
+            "an independent provider, allow bounded fallback to "
+            "the trusted system resolver only when both DoH "
+            "endpoints fail (with the downgrade logged and "
+            "alerted, never silent), shorten the DoH timeout so "
+            "fallback happens inside the checkout deadline, and "
+            "allowlist both endpoints in the egress firewall. "
+            "The primary acks in 3m, on time against the "
+            "standard policy's 5m window, then enables the "
+            "bounded trusted fallback while the impact grows "
+            "from fresh lookups failing at the strict DoH "
+            "client to new checkout connections failing to "
+            "start to shoppers unable to pay while cached "
+            "connections mask the outage. The fix is only real "
+            "once a probe in every region proves both halves — "
+            "with the primary DoH endpoint blocked, a fresh "
+            "lookup still resolves the payment hostname through "
+            "the second endpoint or the logged trusted fallback "
+            "and a checkout completes, a split-horizon internal "
+            "name still resolves to its private answer rather "
+            "than a public one, and with DoH restored, queries "
+            "use DoH again instead of staying downgraded — the "
+            "check takes 4m in us-east, 7m in us-west and 12m "
+            "in eu-west, where the egress allowlist change has "
+            "to be proven on the data-residency firewall pair "
+            "before fallback can be trusted."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=23,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to block the primary DoH endpoint and
+        # show a fresh payment lookup and checkout succeed
+        # via the second endpoint or logged trusted fallback,
+        # show split-horizon names stay private, and show
+        # queries return to DoH once it is restored — 4m in
+        # us-east, 7m in us-west and 12m in eu-west, where
+        # the egress allowlist must be proven on the
+        # data-residency firewall pair. The total is 23m,
+        # 14m more than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If fresh lookups SERVFAIL while direct queries to "
+            "the system resolver and authoritative DNS answer "
+            "correctly, check the stub's mode: strict DoH "
+            "against one unreachable endpoint fails closed with "
+            "no fallback, while cached answers and open "
+            "connections mask it.",
+            "Do not hardcode dependency IPs or fall back to an "
+            "arbitrary public plaintext resolver — add a second "
+            "independent DoH endpoint, allow bounded, logged "
+            "fallback to the trusted system resolver only, and "
+            "shorten the DoH timeout inside the checkout "
+            "deadline.",
+            "Prove both halves per region — with the primary "
+            "DoH endpoint blocked a fresh payment lookup and "
+            "checkout still succeed and split-horizon names "
+            "stay private, and with DoH restored queries use "
+            "DoH again; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Checkout's stub resolver is strict-mode "
+            "DNS-over-HTTPS against a single provider endpoint with "
+            "fallback disabled, so an unreachable endpoint "
+            "fails every fresh lookup closed",
+            "New connections to payment, inventory and "
+            "fraud-check hostnames cannot start while cached answers, "
+            "open connections and IP-literal health checks stay "
+            "green",
+            "Shoppers cannot check out even though the trusted "
+            "system resolver and authoritative DNS answer "
+            "correctly when queried directly",
+        ),
+    ),
 }
 
 
