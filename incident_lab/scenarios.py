@@ -8271,6 +8271,126 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-flow-control-window-stall": Scenario(
+        name="http2-flow-control-window-stall",
+        service="checkout-edge",
+        title="An edge rollout stops returning HTTP/2 connection-level "
+              "flow-control credit, so multiplexed partner uploads stall "
+              "after the first 65,535 bytes on a connection while small "
+              "checkouts and synthetics stay green",
+        severity="critical",
+        description=(
+            "Partner terminals upload payout files and bulk orders to "
+            "checkout over long-lived HTTP/2 connections, multiplexing "
+            "several uploads on one connection. HTTP/2 flow control is "
+            "credit-based at two levels at once: every stream has its own "
+            "window and the whole connection has one too, both starting at "
+            "65,535 bytes, and a sender may only send DATA while both "
+            "windows allow it, so the receiver must return credit with "
+            "WINDOW_UPDATE frames — stream-scoped for the stream window and "
+            "stream 0 for the connection window — as it consumes bytes. An "
+            "edge rollout refactors the DATA handler to replenish only the "
+            "stream window when an upload finishes and drops the "
+            "connection-level WINDOW_UPDATE entirely, so the first 65,535 "
+            "bytes across all streams on a connection flow, the shared "
+            "connection window reaches zero, and every upload on that "
+            "connection stalls mid-body with no error, no reset and a "
+            "perfectly healthy TCP connection, while small checkouts and "
+            "the synthetic probe, whose bodies fit inside the initial "
+            "window, keep succeeding and HTTP/1.1 clients, which have no "
+            "flow-control windows, are unaffected, so TLS, DNS, origin and "
+            "synthetics stay green and the stall looks like slow partner "
+            "networks. This is not http2-settings-ack-timeout, where the "
+            "edge actively closes healthy connections with GOAWAY "
+            "SETTINGS_TIMEOUT — here nothing is closed and the sender is "
+            "lawfully waiting for credit that never comes; it is not "
+            "http2-rapid-reset-mitigation, where attackers churn streams "
+            "with RST_STREAM — here clients send one honest large body and "
+            "then go silent because the protocol forbids them to send more; "
+            "and it is not connection-pool-exhaustion, where database "
+            "connections are held by a slow query — here the connections "
+            "are idle and healthy and the missing resource is flow-control "
+            "credit. The team must not raise SETTINGS_INITIAL_WINDOW_SIZE "
+            "to an enormous value and trade the stall for unbounded "
+            "buffering and memory exhaustion, nor tell partners to split "
+            "every file into tiny requests or fall back to HTTP/1.1, nor "
+            "restart edge nodes to reset the windows and watch the stall "
+            "return 65,535 bytes later; instead send a connection-level "
+            "WINDOW_UPDATE (stream 0) as bytes are consumed, separately "
+            "from stream-level credit, replenish before the window reaches "
+            "zero so senders never wait on a round trip, keep a bounded "
+            "total buffer per connection, and alert on connection-window "
+            "remaining, WINDOW_UPDATE frames sent by scope, and streams "
+            "stalled with DATA unsent. The primary acks in 3m, on time "
+            "against the standard policy's 5m window, then restores the "
+            "connection-level credit while the impact grows from a DATA "
+            "handler that never returns connection credit to multiplexed "
+            "uploads stalling after the first 65,535 bytes to partner "
+            "payout and bulk-order uploads hanging on every long-lived "
+            "connection. The fix is only real once a probe in every region "
+            "proves both halves — a multiplexed upload far larger than the "
+            "initial window completes on one connection, several concurrent "
+            "streams all make progress instead of one starving the others, "
+            "a sender that ignores the window and over-sends DATA is still "
+            "rejected with FLOW_CONTROL_ERROR, and a slow consumer still "
+            "applies backpressure instead of the edge buffering without "
+            "bound."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to push a multiplexed upload far past
+        # the initial 65,535-byte connection window, show
+        # concurrent streams all progressing, show an
+        # over-sending client still rejected with
+        # FLOW_CONTROL_ERROR, and show a slow consumer still
+        # applying backpressure — 4m in us-east, 8m in
+        # us-west and 12m in eu-west, where the partner
+        # upload fleet is largest and each connection pool
+        # is re-proved. The total is 24m, 15m more than
+        # the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If multiplexed HTTP/2 uploads stall mid-body after "
+            "roughly 65,535 bytes per connection with no error "
+            "while small requests stay green, check the "
+            "connection flow-control window — stream-level "
+            "WINDOW_UPDATEs do not replenish the shared "
+            "connection window, which needs its own stream 0 "
+            "credit as bytes are consumed.",
+            "Do not raise SETTINGS_INITIAL_WINDOW_SIZE without "
+            "bound, split uploads into tiny requests, or restart "
+            "nodes to reset windows. Return connection-level "
+            "credit before the window reaches zero, keep total "
+            "buffering bounded, and alert on window remaining "
+            "and WINDOW_UPDATEs by scope.",
+            "Prove both halves per region — a multiplexed upload "
+            "far larger than the initial window completes and "
+            "concurrent streams all progress, an over-sending "
+            "client is still rejected with FLOW_CONTROL_ERROR, "
+            "and a slow consumer still applies backpressure; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An edge rollout refactors the HTTP/2 DATA handler to "
+            "replenish only stream windows and drops the "
+            "connection-level WINDOW_UPDATE entirely",
+            "Multiplexed partner uploads stall mid-body once the "
+            "shared 65,535-byte connection window is spent, with "
+            "no error or reset, while small checkouts and "
+            "synthetics that fit the initial window stay green",
+            "Payout and bulk-order uploads hang on every "
+            "long-lived connection and partners retry onto fresh "
+            "connections that stall at the same byte count, even "
+            "though TLS, DNS, origin and TCP are all healthy",
+        ),
+    ),
+
 }
 
 
