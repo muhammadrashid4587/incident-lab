@@ -6246,6 +6246,147 @@ SCENARIOS = {
             "that cannot connect at all",
         ),
     ),
+    "http3-quic-connection-migration-failure": Scenario(
+        name="http3-quic-connection-migration-failure",
+        service="checkout-edge",
+        title="The checkout edge load-balances HTTP/3 by UDP source address instead of QUIC connection ID, so mobile clients that switch networks mid-checkout land on a node without their connection state and stall until timeout while stationary clients stay healthy",
+        severity="critical",
+        description=(
+            "A checkout-edge template change load-balances "
+            "HTTP/3 by hashing the UDP source IP and port "
+            "instead of routing on the QUIC destination "
+            "connection ID. QUIC connections are identified "
+            "by connection IDs precisely so they can "
+            "survive a path change: when a phone moves "
+            "from Wi-Fi to cellular, or a carrier NAT "
+            "rebinds its port, the client keeps the same "
+            "connection ID, the server validates the new "
+            "path, and streams continue without a new "
+            "handshake. With address hashing, the migrated "
+            "packets hash to a different edge node that "
+            "holds none of the connection's keys or stream "
+            "state, so that node drops them or answers "
+            "with a stateless reset, the checkout stalls "
+            "until the idle timeout, and the app finally "
+            "re-handshakes with the in-flight request lost. "
+            "Stationary desktop clients and the synthetic "
+            "checks, which never change address, negotiate "
+            "h3 and check out normally, so dashboards stay "
+            "green while mobile failures cluster on "
+            "handovers and support hears that the app "
+            "freezes when shoppers leave the house or "
+            "board a train. This is not "
+            "load-balancer-ingress-outage, where ingress "
+            "fails for everyone — here only clients whose "
+            "address changes mid-connection are dropped; "
+            "it is not network-partition, where regions "
+            "lose connectivity to each other — here every "
+            "node is reachable and the packets simply "
+            "arrive at the wrong one; it is not "
+            "connection-drain-failure, where deploys reset "
+            "in-flight work — here no deploy touches the "
+            "connection, the client's own path change "
+            "does; and it is not "
+            "tls-alpn-negotiation-mismatch, where affected "
+            "clients never finish the handshake — here "
+            "the handshake succeeds and an established "
+            "connection dies on migration. The team must "
+            "not pin clients by source IP, because the "
+            "address changing is the whole point, nor "
+            "raise the QUIC idle timeout, because that "
+            "only makes shoppers stall longer, nor blame "
+            "carriers or tell shoppers to stay on Wi-Fi, "
+            "nor treat permanently disabling HTTP/3 as "
+            "the fix, although withdrawing the Alt-Svc h3 "
+            "advertisement is a legitimate temporary "
+            "mitigation that drops clients back to h2; "
+            "instead route UDP on the destination "
+            "connection ID with a QUIC-aware load "
+            "balancer, encode the owning node in the "
+            "connection IDs each node issues so any node "
+            "can forward a migrated packet to its owner, "
+            "add a staging test that rebinds the source "
+            "port mid-connection, and alert on migration "
+            "success rate and stateless resets by client "
+            "cohort so a handover-only failure pages "
+            "before support reports do. The primary acks "
+            "in 3m, on time against the standard "
+            "policy's 5m window, then restores "
+            "connection-ID routing while the impact grows "
+            "from migrated packets landing on the wrong "
+            "node to mobile checkouts stalling at every "
+            "handover while stationary synthetics stay "
+            "green to abandoned carts clustering on "
+            "commute routes. The fix is only real once a "
+            "probe in every region proves both halves — "
+            "an h3 client that changes source address "
+            "mid-connection keeps the same connection ID "
+            "and completes a canary checkout without a "
+            "new handshake, a stationary h3 client is "
+            "unaffected, and a packet bearing an unknown "
+            "connection ID is dropped or statelessly "
+            "reset rather than creating state on a "
+            "random node — the check takes 4m in "
+            "us-east, 8m in us-west and 13m in eu-west, "
+            "where carrier NAT rebinding is most frequent "
+            "and handover cohorts take longest to sample "
+            "representatively."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show an h3 client that changes
+        # source address mid-connection keeps its connection
+        # ID and checks out without a new handshake, a
+        # stationary h3 client is unaffected, and an unknown
+        # connection ID creates no state — 4m in us-east,
+        # 8m in us-west and 13m in eu-west, where carrier
+        # NAT rebinding is most frequent. The total is 25m,
+        # 16m more than the 9m default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If mobile checkouts stall at network "
+            "handovers while stationary clients and "
+            "synthetics stay green, look below HTTP: "
+            "count QUIC stateless resets and migration "
+            "attempts by cohort — established h3 "
+            "connections dying exactly when the source "
+            "address changes means packets are reaching "
+            "a node without the connection state.",
+            "Do not pin by source IP or raise the idle "
+            "timeout — the address changing is what "
+            "connection IDs exist for, and a longer "
+            "timeout only stalls shoppers longer; route "
+            "UDP on the destination connection ID and "
+            "encode the owning node in issued IDs.",
+            "Prove both halves per region — a client "
+            "that changes source address mid-connection "
+            "keeps its connection ID and checks out "
+            "without a new handshake, stationary h3 is "
+            "unaffected, and an unknown connection ID "
+            "creates no state; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The edge hashes HTTP/3 by UDP source "
+            "address instead of QUIC connection ID, so "
+            "packets from a client that switches "
+            "networks land on a node without its "
+            "connection state",
+            "Mobile checkouts stall until the QUIC idle "
+            "timeout at every Wi-Fi to cellular handover "
+            "or NAT rebinding while stationary clients "
+            "and synthetic checks stay green",
+            "Abandoned carts and support reports cluster "
+            "on commute routes and shoppers leaving "
+            "Wi-Fi, with in-flight requests lost when "
+            "the app finally re-handshakes",
+        ),
+    ),
 }
 
 
