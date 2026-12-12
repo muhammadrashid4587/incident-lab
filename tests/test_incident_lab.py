@@ -21543,6 +21543,231 @@ class TestTlsPskBinderFailureScenario(unittest.TestCase):
         self.assertIn("81/100", out)
 
 
+class TestDnsAxfrZoneTransferExposureScenario(
+        unittest.TestCase):
+    """dns-axfr-zone-transfer-exposure: a DNS template
+    change drops the allow-transfer ACL, so anyone can
+    pull checkout's whole zone with AXFR — origin and
+    staging hostnames included — while ordinary
+    resolution stays green.
+
+    Distinct from dns-outage (resolution itself fails;
+    here it works and the failure is disclosure), from
+    dns-caa-issuance-block (a CAA record refuses a
+    certificate; here no record is wrong, the whole
+    zone is readable) and from dns-ds-record-mismatch /
+    dns-nsec3-iteration-mismatch (validators reject
+    answers; here every answer validates and too much
+    is handed out).
+
+    The primary acks on time in 4m, mitigates in 24m
+    and scores 94, burning 64.8% of the monthly error
+    budget. Confirming that an external AXFR is
+    refused, a secondary still transfers a bumped
+    serial, and resolution and a checkout complete, in
+    every region costs 22m: 4m in us-east, 7m in
+    us-west and 11m in eu-west, where an anycast node
+    is last to pick up the restored ACL — so
+    mitigation lands at 50m and the score drops to 83,
+    6 points below the 89 the 3m-default costs scored,
+    and the burn reaches 115.7%.
+    """
+
+    def test_dns_axfr_zone_transfer_exposure(self):
+        scenario = get("dns-axfr-zone-transfer-exposure")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service,
+                         "checkout-edge-dns")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 22)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_94(self):
+        result = simulate(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 28)
+        self.assertEqual(score.time_to_resolve_min, 40)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (4m ack inside 5m grace) - 6 (28m to
+        # mitigate past the 15m grace, halved) = 94.
+        self.assertEqual(score.points, 94)
+        self.assertEqual(score.downtime_min, 28)
+        self.assertEqual(score.error_budget_burn_pct, 64.8)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("dns-axfr-zone-transfer-exposure")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_83(self):
+        result = simulate(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 22)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 11})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(8, "us-east"), (15, "us-west"),
+             (26, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (11m)"])
+        self.assertEqual(score.time_to_mitigate_min, 50)
+        self.assertEqual(score.time_to_resolve_min, 62)
+        # 100 - 0 - 0 - 17 (50m past 15m grace, halved) = 83.
+        self.assertEqual(score.points, 83)
+        self.assertEqual(score.downtime_min, 50)
+        self.assertEqual(score.error_budget_burn_pct, 115.7)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 7m, eu-west 11m, +22m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 7, "eu-west": 11})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(
+            get("dns-axfr-zone-transfer-exposure"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 37)
+        self.assertEqual(result.score.time_to_resolve_min, 49)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 85.6)
+
+    def test_what_if_turning_verification_on_costs_11_points(self):
+        base = simulate(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 83)
+        self.assertEqual(outcome.points_delta, -11)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 24\nresolve 12\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 83)
+        plain_drill = run_drill(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 24\nresolve 12\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("dns-axfr-zone-transfer-exposure"),
+            DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 94)
+
+    def test_template_round_trips_axfr_exposure(self):
+        data = scenario_to_dict(
+            get("dns-axfr-zone-transfer-exposure"))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {
+                    "dns-axfr-zone-transfer-exposure": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(
+            loaded["dns-axfr-zone-transfer-exposure"],
+            get("dns-axfr-zone-transfer-exposure"))
+
+    def test_shift_runs_axfr_exposure_like_a_run(self):
+        # Burns 64.8% and disk-full another 53.3% (118.1%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("dns-axfr-zone-transfer-exposure"),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [94, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 118.1)
+        self.assertEqual(shift.shift_points, 63.3)
+        verified = simulate_shift(
+            [get("dns-axfr-zone-transfer-exposure")],
+            DEFAULT_POLICY, slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [83])
+        self.assertEqual(verified.total_burn_pct, 115.7)
+
+    def test_cli_runs_dns_axfr_zone_transfer_exposure(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "dns-axfr-zone-transfer-exposure"]), 0)
+        self.assertIn("94/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "dns-axfr-zone-transfer-exposure",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     22m "
+            "(us-east 4m, us-west 7m, eu-west 11m)", out)
+        self.assertIn("83/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -22764,7 +22989,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.131.0", text)
+        self.assertIn("Generated by incident-lab 0.132.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -22967,7 +23192,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.131.0")
+                         "incident-lab 0.132.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -23628,7 +23853,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.131.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.132.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

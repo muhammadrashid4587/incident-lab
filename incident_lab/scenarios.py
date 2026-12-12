@@ -7694,6 +7694,140 @@ SCENARIOS = {
             "healthy",
         ),
     ),
+    "dns-axfr-zone-transfer-exposure": Scenario(
+        name="dns-axfr-zone-transfer-exposure",
+        service="checkout-edge-dns",
+        title="A DNS template change lets anyone transfer checkout's whole zone with AXFR, exposing origin and staging hostnames while ordinary resolution stays green",
+        severity="critical",
+        description=(
+            "Checkout's authoritative DNS servers answer "
+            "ordinary queries for everyone, but a full "
+            "zone transfer — an AXFR request over TCP "
+            "port 53 — is meant only for the secondary "
+            "servers that replicate the zone, restricted "
+            "by an allow-transfer ACL naming those "
+            "secondaries and authenticated with TSIG "
+            "keys. A config-template migration rewrites "
+            "the authoritative config and drops that "
+            "ACL, leaving the server default of allowing "
+            "transfers from anyone, so any unauthenticated "
+            "host on the internet can pull the entire "
+            "zone in one request: every record, including "
+            "the origin A records sitting behind the CDN "
+            "and WAF, staging and admin hostnames never "
+            "meant to be enumerated, mail and SRV "
+            "records, and TXT records carrying domain-"
+            "verification tokens. Nothing breaks — "
+            "shoppers resolve checkout normally, "
+            "secondaries keep transferring, synthetics "
+            "stay green — so the exposure surfaces only "
+            "when an external scan or the transfer logs "
+            "show AXFRs from addresses that are not "
+            "secondaries, by which time whoever pulled "
+            "the zone has a map for bypassing the CDN "
+            "straight to the origin and a list of softer "
+            "targets to probe. This is not dns-outage, "
+            "where resolution itself fails — here "
+            "resolution works perfectly and the failure "
+            "is disclosure; it is not dns-caa-issuance-"
+            "block, where a CAA record refuses a "
+            "certificate — here no record is wrong, the "
+            "whole zone is simply readable; and it is "
+            "not dns-ds-record-mismatch or "
+            "dns-nsec3-iteration-mismatch, where "
+            "validators reject answers — here every "
+            "answer validates and too much of it is "
+            "handed out. The team must not disable zone "
+            "transfers entirely, since secondaries then "
+            "stop receiving updates and serve a stale "
+            "zone until the SOA expire timer runs out "
+            "and they start answering SERVFAIL, nor "
+            "block TCP port 53 wholesale, which breaks "
+            "large and DNSSEC-signed responses that "
+            "legitimately fall back to TCP, nor just "
+            "rename the origin and staging hosts while "
+            "the next AXFR hands out the new names; "
+            "instead restore the allow-transfer ACL "
+            "naming only the secondaries, require TSIG "
+            "for transfers (IXFR as well as AXFR), "
+            "confirm every authoritative node, anycast "
+            "included, carries the restriction, audit "
+            "the transfer logs to see who already pulled "
+            "the zone and when, rotate any verification "
+            "tokens or shared secrets the TXT records "
+            "exposed, move internal-only names into a "
+            "private split-horizon zone, and alert on "
+            "any transfer request from an address that "
+            "is not a known secondary. The primary acks "
+            "in 4m, on time against the standard "
+            "policy's 5m window, then restores the ACL "
+            "while the impact grows from an open "
+            "transfer policy to unknown hosts holding "
+            "the full zone to origin and staging targets "
+            "being probed directly. The fix is only "
+            "real once a probe in every region proves "
+            "both halves — an AXFR from an unlisted "
+            "external address is refused, a secondary "
+            "still transfers and picks up a bumped zone "
+            "serial, and ordinary resolution and a "
+            "checkout still complete — the check takes "
+            "4m in us-east, 7m in us-west and 11m in "
+            "eu-west, where an anycast authoritative "
+            "node is last to pick up the restored ACL "
+            "and the secondary transfer has to be "
+            "watched through a serial bump before the "
+            "region is declared fixed."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show an AXFR from an unlisted
+        # external address is refused, a secondary still
+        # transfers and picks up a bumped serial, and
+        # ordinary resolution and a checkout complete —
+        # 4m in us-east, 7m in us-west and 11m in eu-west,
+        # where an anycast node is last to pick up the ACL.
+        # The total is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            "If resolution and synthetics stay green "
+            "but transfer logs show AXFRs from addresses "
+            "that are not secondaries, check the "
+            "allow-transfer ACL — a template that drops "
+            "it leaves the default of letting anyone "
+            "pull the whole zone, origin and staging "
+            "hostnames included.",
+            "Do not disable transfers or block TCP 53 "
+            "wholesale — secondaries would go stale and "
+            "large DNSSEC answers need TCP. Restore the "
+            "ACL naming only the secondaries, require "
+            "TSIG for AXFR and IXFR, and audit who "
+            "already transferred the zone.",
+            "Prove both halves per region — an external "
+            "AXFR is refused and a secondary still "
+            "transfers a bumped serial while resolution "
+            "and checkout complete; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A config-template migration drops the "
+            "allow-transfer ACL, so checkout's "
+            "authoritative servers accept AXFR zone "
+            "transfers from any address",
+            "Unauthenticated hosts pull the entire zone "
+            "— origin records behind the CDN, staging "
+            "and admin hostnames, TXT tokens — while "
+            "ordinary resolution and synthetics stay "
+            "green",
+            "Whoever holds the zone map can bypass the "
+            "CDN and WAF straight to the origin and "
+            "probe the softer staging targets it named",
+        ),
+    ),
 }
 
 
