@@ -8676,6 +8676,158 @@ SCENARIOS = {
         ),
     ),
 
+    "kubernetes-network-policy-deny-all": Scenario(
+        name="kubernetes-network-policy-deny-all",
+        service="checkout-platform",
+        title="A default-deny NetworkPolicy lands in the "
+              "checkout namespace before its allow policies, "
+              "so every pod-to-pod flow is dropped while "
+              "pods, endpoints, deploys and the API server "
+              "stay green",
+        severity="critical",
+        description=(
+            "Checkout runs in its own Kubernetes namespace, "
+            "and a security hardening rollout adds a "
+            "default-deny NetworkPolicy there: an empty "
+            "podSelector selecting every pod in the "
+            "namespace, policyTypes Ingress and Egress, "
+            "and no ingress or egress rules at all. That "
+            "shape is a legitimate baseline — a pod no "
+            "policy selects accepts traffic from anywhere, "
+            "but once a policy selects it for a direction, "
+            "only the flows some policy explicitly allows "
+            "get through, and NetworkPolicies are purely "
+            "additive, a union of allows with no explicit "
+            "deny rules. The mistake is ordering and "
+            "labels: GitOps applies the default-deny first, "
+            "while the companion allow policies that were "
+            "meant to land with it select the ingress "
+            "controller and database namespaces by a "
+            "team label those namespaces do not carry, so "
+            "they match nothing. From that moment the CNI "
+            "drops new connections in both directions: the "
+            "ingress controller cannot reach checkout pods, "
+            "and checkout pods cannot reach kube-dns on "
+            "UDP or TCP 53, the orders database or the "
+            "payment service, so name lookups and every "
+            "downstream call time out. Everything else "
+            "looks healthy — the pods run, exec liveness "
+            "probes pass, Services still list ready "
+            "endpoints, deploys and scaling succeed, and "
+            "kubectl get, describe and apply all answer, "
+            "because the API server, etcd, nodes and the "
+            "workloads themselves are fine and only the "
+            "data-plane flows between pods are refused. "
+            "This is not "
+            "kubernetes-admission-webhook-timeout, where "
+            "writes sent for review hang and no new pod "
+            "can be created — here pods are created and "
+            "scheduled happily and then cannot talk to "
+            "anything; it is not "
+            "kubernetes-control-plane-outage, where the "
+            "API servers themselves are down and reads "
+            "fail too; and it is not "
+            "kubernetes-pdb-stuck-drain, where a "
+            "PodDisruptionBudget refuses voluntary "
+            "evictions — here nothing is being evicted. "
+            "The team must not delete the default-deny "
+            "policy or add an allow-all rule for "
+            "0.0.0.0/0, which silently reopens the "
+            "namespace to every pod in the cluster and "
+            "throws away the segmentation the rollout was "
+            "for, nor disable NetworkPolicy enforcement "
+            "in the CNI; instead land the allow policies "
+            "with selectors that match reality — select "
+            "the ingress and data namespaces by their "
+            "kubernetes.io/metadata.name label or label "
+            "them deliberately, allow ingress only from "
+            "the ingress controller pods on the checkout "
+            "port, allow egress only to kube-dns on 53 "
+            "over both UDP and TCP and to the database "
+            "and payment namespaces on their ports — "
+            "apply allows before or atomically with the "
+            "default-deny, rehearse the pair in staging "
+            "with a synthetic pod-to-pod and DNS probe, "
+            "and alert on dropped flows by policy and "
+            "namespace. The primary acks in 4m, on time "
+            "against the standard policy's 5m window, "
+            "then ships the corrected allow policies "
+            "while the impact grows from a default-deny "
+            "landing ahead of its allows to ingress, DNS "
+            "and downstream flows all dropped to checkout "
+            "unreachable in every cluster while pods, "
+            "endpoints and deploys stay green. The fix is "
+            "only real once a probe in every region "
+            "proves both halves — the ingress controller "
+            "reaches checkout and checkout resolves names "
+            "and reaches the database and payment service "
+            "on their ports, while a pod in an unrelated "
+            "namespace still cannot reach checkout, "
+            "checkout still cannot reach arbitrary "
+            "destinations, and the default-deny policy is "
+            "still in place."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show the allowed flows working —
+        # ingress to checkout, checkout to kube-dns on UDP
+        # and TCP 53, to the database and to payments — and
+        # the denied flows still denied, an unrelated
+        # namespace's pod refused and arbitrary egress
+        # refused with the default-deny still present — 6m
+        # in us-east, 9m in us-west and 13m in eu-west,
+        # where the cluster fleet is largest and each
+        # cluster's policies are re-proved. The total is
+        # 28m, 19m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "If pods are Running, endpoints are populated "
+            "and deploys succeed but every new connection "
+            "times out — ingress in, DNS and downstreams "
+            "out — suspect the data plane, not the "
+            "workloads: a default-deny NetworkPolicy "
+            "selecting every pod drops all flows no allow "
+            "policy matches.",
+            "Do not delete the default-deny or allow "
+            "0.0.0.0/0 to get checkout back; that reopens "
+            "the namespace to the whole cluster. Fix the "
+            "allow policies' selectors so they match the "
+            "real ingress, DNS, database and payment "
+            "namespaces and ports.",
+            "Prove both halves per region — allowed "
+            "ingress, DNS on UDP and TCP 53, database and "
+            "payment flows work, an unrelated namespace "
+            "is still refused, arbitrary egress is still "
+            "refused, and the default-deny is still "
+            "present; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A default-deny NetworkPolicy with an empty "
+            "podSelector and no rules lands in the "
+            "checkout namespace ahead of its allow "
+            "policies, whose namespace selectors match "
+            "labels the ingress and data namespaces do "
+            "not carry",
+            "The CNI drops new connections in both "
+            "directions: the ingress controller cannot "
+            "reach checkout pods, and checkout pods cannot "
+            "reach kube-dns, the orders database or the "
+            "payment service, so lookups and downstream "
+            "calls time out",
+            "Checkout is unreachable in every cluster "
+            "while the pods run, exec probes pass, "
+            "Services list ready endpoints, deploys and "
+            "scaling succeed and kubectl reads and writes "
+            "answer normally",
+        ),
+    ),
+
 }
 
 
