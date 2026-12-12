@@ -7410,6 +7410,145 @@ SCENARIOS = {
             "healthy",
         ),
     ),
+    "dns-nsec3-iteration-mismatch": Scenario(
+        name="dns-nsec3-iteration-mismatch",
+        service="checkout-edge-dns",
+        title="A partial NSEC3 re-sign leaves checkout's zone with two iteration counts, so validating resolvers cannot prove wildcard merchant hostnames and return SERVFAIL while exact names and non-validating clients stay green",
+        severity="critical",
+        description=(
+            "Per-merchant checkout hostnames are answered "
+            "by a wildcard record in checkout's "
+            "DNSSEC-signed zone, so a validating resolver "
+            "also needs the NSEC3 proof that the exact "
+            "merchant name does not exist before it can "
+            "accept the wildcard answer: a matching NSEC3 "
+            "for the closest encloser, a covering NSEC3 for "
+            "the next closer name, and a matching NSEC3 for "
+            "the wildcard itself, all hashed with the same "
+            "algorithm, salt and iteration count. A "
+            "hardening change raises the zone's NSEC3 "
+            "iteration count from 0 to 10, but the signer "
+            "runs incrementally and only rehashes the names "
+            "that changed, leaving most NSEC3 records — "
+            "including records the wildcard proof needs — "
+            "hashed at the old count of 0 while the changed "
+            "names carry records hashed at 10. No single "
+            "parameter set now has a complete chain, so a "
+            "validating resolver cannot assemble the proof, "
+            "marks the answer bogus and returns SERVFAIL "
+            "for merchant checkout hostnames, and likewise "
+            "for authenticated NXDOMAIN and NODATA answers, "
+            "while exact names such as the apex and www "
+            "still validate on their signatures alone, "
+            "non-validating resolvers accept the wildcard "
+            "answer, and synthetics querying exact names or "
+            "the authoritative servers directly stay green. "
+            "This is not dnssec-signature-expiry, where the "
+            "RRSIGs lapse — here every signature is fresh "
+            "and the nonexistence proof is what breaks; it "
+            "is not dns-ds-record-mismatch, where the "
+            "parent points at a key the child no longer "
+            "serves and the whole zone is bogus — here the "
+            "chain of trust is intact and exact names "
+            "resolve; and it is not dns-outage, where "
+            "lookups fail for everyone — here only answers "
+            "that need an NSEC3 proof fail, and only behind "
+            "validating resolvers. The team must not delete "
+            "the DS record or disable DNSSEC and downgrade "
+            "the zone to an insecure delegation, nor delete "
+            "the wildcard and try to enumerate every "
+            "merchant hostname, nor tell shoppers to switch "
+            "to a non-validating resolver, nor just bump "
+            "the zone serial or flush caches while the "
+            "mixed chain remains; instead re-sign the whole "
+            "zone, not incrementally, under one parameter "
+            "set — returning the iteration count to 0, "
+            "since extra iterations buy no meaningful "
+            "protection and only cost validators work — "
+            "regenerating every NSEC3 owner hash and "
+            "signature, publish it as a new serial, confirm "
+            "every authoritative server serves that serial, "
+            "and gate future parameter changes on a full "
+            "re-sign plus a pre-publish check that exact, "
+            "wildcard, NXDOMAIN and NODATA answers all "
+            "validate, with an alert if a zone ever carries "
+            "more than one NSEC3 parameter set. The primary "
+            "acks in 4m, on time against the standard "
+            "policy's 5m window, then re-signs the zone "
+            "while the impact grows from validating "
+            "resolvers returning SERVFAIL for merchant "
+            "hostnames to shoppers behind them unable to "
+            "check out while exact-name synthetics stay "
+            "green. The fix is only real once a probe in "
+            "every region proves both halves — a validating "
+            "resolver resolves a per-merchant wildcard "
+            "hostname with the AD bit set and a checkout "
+            "completes through it, an exact name still "
+            "resolves, every NSEC3 record in the proof "
+            "shares one algorithm, salt and iteration "
+            "count, and a deliberately nonexistent name "
+            "outside the wildcard still returns an "
+            "authenticated NXDOMAIN rather than SERVFAIL or "
+            "a waved-through answer — the check takes 4m in "
+            "us-east, 9m in us-west and 13m in eu-west, "
+            "where the authoritative anycast nodes are last "
+            "to pick up the new serial and resolvers hold "
+            "the cached failures longest."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=28,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to resolve a wildcard merchant hostname
+        # through a validating resolver with the AD bit and a
+        # completed checkout, show one NSEC3 parameter set
+        # across the proof, and show a nonexistent name still
+        # returns authenticated NXDOMAIN — 4m in us-east, 9m
+        # in us-west and 13m in eu-west, where authoritative
+        # nodes pick up the new serial last. The total is
+        # 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+
+            "If exact names resolve but per-merchant "
+            "wildcard hostnames SERVFAIL behind validating "
+            "resolvers, fetch the NSEC3 records in the "
+            "wildcard proof and compare their algorithm, "
+            "salt and iteration count — a partial re-sign "
+            "leaves two parameter sets and no complete "
+            "chain.",
+            "Do not disable DNSSEC or delete the wildcard — "
+            "re-sign the whole zone under one parameter "
+            "set, returning iterations to 0, regenerate "
+            "every NSEC3 hash, and confirm every "
+            "authoritative server serves the new serial.",
+            "Prove both halves per region — a validating "
+            "resolver resolves a wildcard merchant hostname "
+            "with the AD bit and checkout completes, and a "
+            "nonexistent name outside the wildcard still "
+            "returns authenticated NXDOMAIN; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+
+            "A partial re-sign leaves checkout's zone "
+            "carrying NSEC3 records hashed at two iteration "
+            "counts, so no single parameter set has a "
+            "complete proof chain",
+            "Validating resolvers mark wildcard merchant "
+            "hostnames bogus and return SERVFAIL while "
+            "exact names, non-validating clients and "
+            "authoritative synthetics stay green",
+            "Shoppers behind validating resolvers cannot "
+            "reach merchant checkouts at all even though "
+            "the zone, its signatures and the origin are "
+            "all healthy",
+        ),
+    ),
 }
 
 
