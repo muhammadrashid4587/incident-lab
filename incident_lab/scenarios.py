@@ -8974,6 +8974,164 @@ SCENARIOS = {
         ),
     ),
 
+    "kubernetes-service-account-token-audience-mismatch": Scenario(
+        name="kubernetes-service-account-token-audience-mismatch",
+        service="checkout-platform",
+        title="A projected service-account token is "
+              "minted for the Kubernetes API server "
+              "instead of the payments service, so "
+              "every checkout pod's correctly signed "
+              "token is rejected with 401 for the "
+              "wrong audience while pods, network "
+              "and RBAC all stay green",
+        severity="critical",
+        description=(
+            "Checkout pods authenticate to the internal "
+            "payments service with a bound, projected "
+            "service-account token: a short-lived JWT "
+            "the kubelet mounts and rotates, signed by "
+            "the cluster, naming the checkout service "
+            "account as its subject and payments-api "
+            "as its audience, the one recipient the "
+            "token is meant for. The payments service "
+            "checks the signature, the expiry, the "
+            "subject and that audience before it "
+            "authorizes a payment, which is what stops "
+            "a token minted for some other recipient "
+            "being replayed against it. A security "
+            "rollout regenerates the deployment "
+            "template and fills the projected volume's "
+            "audience field with the Kubernetes API "
+            "server's own audience instead of "
+            "payments-api. Every new pod therefore "
+            "gets a token that is correctly signed, "
+            "unexpired and for the right service "
+            "account, but addressed to the wrong "
+            "recipient, and the payments service "
+            "rejects each one with 401 for an invalid "
+            "audience. Old pods keep authorizing "
+            "payments until the rollout replaces them, "
+            "then no checkout can take a payment. "
+            "Everything else looks healthy: the pods "
+            "run and pass readiness, which never calls "
+            "payments; DNS, TCP and TLS to the "
+            "payments service all succeed, so this is "
+            "an answered 401, not a dropped connection; "
+            "RBAC is untouched and kubectl auth can-i "
+            "still says yes, because authentication "
+            "fails before authorization is ever "
+            "reached; and the same token is accepted "
+            "by the API server it was minted for, "
+            "which masks the fault in every check that "
+            "only talks to Kubernetes. This is not "
+            "kubernetes-network-policy-deny-all, where "
+            "the CNI drops the connection and nothing "
+            "answers — here the payments service "
+            "answers and refuses the credential; it "
+            "is not kubernetes-admission-webhook-"
+            "timeout, where no new pod can be created "
+            "— here pods create, start and go Ready "
+            "happily; and it is not kubernetes-"
+            "control-plane-outage, where the API "
+            "servers are down — here they are up and "
+            "happily accept the very token payments "
+            "rejects. The team must not widen the "
+            "payments verifier to accept any audience, "
+            "or the API server's audience in "
+            "particular, which would let any token "
+            "minted for Kubernetes itself be replayed "
+            "against payments and throw away the "
+            "audience binding the rollout was for, "
+            "nor fall back to a long-lived shared "
+            "secret, nor grant the service account "
+            "broader RBAC for a failure that happens "
+            "before authorization; instead set the "
+            "projected volume's audience back to "
+            "exactly payments-api, roll the pods so "
+            "each remounts a token minted for the "
+            "right recipient — rotation refreshes a "
+            "token, it does not change the audience "
+            "the volume asks for — canary one pod and "
+            "decode its token's audience claim before "
+            "the fleet follows, and alert on "
+            "payments 401s by rejection reason and "
+            "presented audience. The primary acks in "
+            "4m, on time against the standard "
+            "policy's 5m window, then ships the "
+            "corrected template while the impact "
+            "grows from a token minted for the wrong "
+            "recipient to every replaced pod refused "
+            "by payments to no checkout able to take "
+            "a payment while pods, network and RBAC "
+            "stay green. The fix is only real once a "
+            "probe in every region proves both "
+            "halves — a checkout pod's token carries "
+            "the payments-api audience and a test "
+            "payment authorizes, while a token minted "
+            "for the API server's audience, an expired "
+            "token and a token for another service "
+            "account are each still rejected."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves — a checkout pod's
+        # token carrying the payments-api audience with a
+        # test payment authorizing, and a token minted for
+        # the API server's audience, an expired token and
+        # another service account's token each still
+        # rejected — 5m in us-east, 8m in us-west and 13m
+        # in eu-west, where the cluster fleet is largest
+        # and each cluster's tokens are re-proved. The
+        # total is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If checkout pods are Ready, DNS and TLS "
+            "to payments succeed and RBAC checks pass "
+            "but every payment call answers 401, "
+            "decode the projected token's claims: a "
+            "correct signature, subject and expiry "
+            "with the API server's audience instead "
+            "of payments-api is a token addressed to "
+            "the wrong recipient.",
+            "Do not widen the payments verifier to "
+            "accept any audience or fall back to a "
+            "long-lived secret; set the projected "
+            "volume's audience to exactly "
+            "payments-api and roll the pods, since "
+            "rotation alone never changes the "
+            "audience a volume asks for.",
+            "Prove both halves per region — a "
+            "payments-api-audience token authorizes "
+            "a test payment, while an API-server-"
+            "audience token, an expired token and "
+            "another service account's token are "
+            "still rejected; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A regenerated deployment template sets "
+            "the projected service-account token's "
+            "audience to the Kubernetes API server "
+            "instead of payments-api, so new checkout "
+            "pods carry correctly signed tokens "
+            "addressed to the wrong recipient",
+            "The payments service rejects every new "
+            "pod's token with 401 for an invalid "
+            "audience while old pods keep authorizing "
+            "payments until the rollout replaces them",
+            "No checkout can take a payment in any "
+            "cluster while the pods run Ready, DNS, "
+            "TCP and TLS to payments succeed, RBAC "
+            "checks pass and the API server accepts "
+            "the very token payments rejects",
+        ),
+    ),
+
 }
 
 
