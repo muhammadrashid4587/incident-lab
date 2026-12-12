@@ -8828,6 +8828,152 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-continuation-flood": Scenario(
+        name="http2-continuation-flood",
+        service="checkout-edge",
+        title="Attackers open HTTP/2 header blocks and "
+              "never finish them, flooding the edge with "
+              "CONTINUATION frames it buffers without "
+              "limit while legitimate checkouts queue and "
+              "the origin stays idle",
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections. A request's headers arrive as a "
+            "header block: a HEADERS frame, and when the "
+            "block does not fit in one frame, CONTINUATION "
+            "frames carrying the rest, with END_HEADERS "
+            "set only on the last of them. Until "
+            "END_HEADERS arrives the block is incomplete, "
+            "no request exists yet, and the frames of one "
+            "block must arrive contiguously, so nothing "
+            "else on that connection can be processed "
+            "meanwhile. Legitimate clients need a handful "
+            "of CONTINUATION frames at most, for a large "
+            "cookie jar. The edge, though, puts no bound "
+            "on an unfinished block: no cap on "
+            "CONTINUATION frames or buffered header bytes, "
+            "no deadline for END_HEADERS to arrive, and "
+            "the SETTINGS_MAX_HEADER_LIST_SIZE it "
+            "advertises is never enforced. Attackers "
+            "exploit exactly that: each opens a stream "
+            "with HEADERS and no END_HEADERS, then sends "
+            "CONTINUATION frames forever, so every edge "
+            "worker sits buffering and HPACK-decoding a "
+            "header block that never completes, memory "
+            "and CPU climb, and the connections are "
+            "pinned. Legitimate multiplexed checkouts "
+            "queue behind exhausted workers and time out, "
+            "while the origin is idle, no complete "
+            "request ever reaches it, HTTP/1.1 clients "
+            "are unaffected, and the synthetic checkout, "
+            "with its small headers on a fresh connection, "
+            "still succeeds whenever it lands on a worker "
+            "that is not yet saturated. This is not "
+            "http2-rapid-reset-mitigation, where attackers "
+            "churn streams open and shut with RST_STREAM "
+            "and the cost is stream turnover — here one "
+            "stream per connection stays open and the "
+            "cost is unbounded buffering of a single "
+            "unfinished header block; it is not "
+            "http2-flow-control-window-stall, where DATA "
+            "waits lawfully for flow-control credit — "
+            "header blocks are not flow-controlled at "
+            "all, which is why the flood is not throttled "
+            "by any window; and it is not "
+            "http2-settings-ack-timeout, where the edge "
+            "actively closes healthy connections — here "
+            "it closes nothing, however long the block "
+            "runs. The team must not disable HTTP/2 or "
+            "force HTTP/1.1 and lose multiplexing for "
+            "every shopper, nor ban CONTINUATION frames "
+            "outright and break legitimate large header "
+            "blocks, nor raise worker counts or memory "
+            "for the flood to fill, nor block by source "
+            "address while the sources rotate; instead "
+            "bound every header block — cap its total "
+            "bytes and CONTINUATION frame count, enforce "
+            "the advertised MAX_HEADER_LIST_SIZE, set a "
+            "deadline by which END_HEADERS must arrive, "
+            "and past any bound fail the stream or close "
+            "the connection with GOAWAY instead of "
+            "buffering further — and alert on buffered "
+            "header bytes, CONTINUATION frames per block "
+            "and time spent with a header block open, by "
+            "connection. The primary acks in 3m, on time "
+            "against the standard policy's 5m window, "
+            "then ships the bounds while the impact "
+            "grows from an edge that buffers unfinished "
+            "header blocks without limit to workers "
+            "pinned decoding CONTINUATION floods to "
+            "legitimate checkouts timing out on every "
+            "edge node while the origin sits idle. The "
+            "fix is only real once a probe in every "
+            "region proves both halves — a CONTINUATION "
+            "flood is cut off at the bound with the "
+            "connection closed and buffered memory held "
+            "flat, while a legitimate checkout whose "
+            "large-but-legal header block spans several "
+            "CONTINUATION frames still completes, and an "
+            "ordinary checkout is unaffected."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=22,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves — a CONTINUATION
+        # flood cut off at the bound with the connection
+        # closed and buffered header memory held flat, and
+        # a legitimate large-but-legal header block spanning
+        # several CONTINUATION frames still completing —
+        # 4m in us-east, 7m in us-west and 12m in eu-west,
+        # where the edge fleet is largest and each node's
+        # bounds are re-proved. The total is 23m, 14m more
+        # than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If edge CPU and memory climb while the "
+            "origin is idle and no complete request "
+            "arrives, look at unfinished header blocks: "
+            "HEADERS without END_HEADERS followed by "
+            "endless CONTINUATION frames pins a worker "
+            "buffering headers, and flow control does "
+            "not throttle header blocks.",
+            "Do not disable HTTP/2, ban CONTINUATION "
+            "frames or add workers for the flood to "
+            "fill; bound each header block's bytes, "
+            "CONTINUATION count and time to END_HEADERS, "
+            "enforce MAX_HEADER_LIST_SIZE, and close "
+            "connections that pass the bound.",
+            "Prove both halves per region — a flood is "
+            "cut off at the bound with memory held flat, "
+            "a legitimate large header block spanning "
+            "several CONTINUATION frames still completes "
+            "and an ordinary checkout is unaffected; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The edge buffers unfinished HTTP/2 header "
+            "blocks with no cap on CONTINUATION frames "
+            "or header bytes, no END_HEADERS deadline "
+            "and an unenforced MAX_HEADER_LIST_SIZE",
+            "Attackers open streams with HEADERS and no "
+            "END_HEADERS and send CONTINUATION frames "
+            "forever, so edge workers sit buffering and "
+            "decoding header blocks that never complete "
+            "while memory and CPU climb",
+            "Legitimate multiplexed checkouts queue "
+            "behind exhausted edge workers and time out "
+            "on every node while the origin sits idle, "
+            "HTTP/1.1 clients are unaffected and the "
+            "small-header synthetic still succeeds",
+        ),
+    ),
+
 }
 
 

@@ -23387,6 +23387,225 @@ class TestKubernetesNetworkPolicyDenyAllScenario(
         self.assertIn("80/100", out)
 
 
+class TestHttp2ContinuationFloodScenario(unittest.TestCase):
+    """http2-continuation-flood: attackers open HTTP/2
+    header blocks with HEADERS and no END_HEADERS, then
+    send CONTINUATION frames forever, and the edge
+    buffers each unfinished block with no cap on frames
+    or header bytes, no END_HEADERS deadline and an
+    unenforced MAX_HEADER_LIST_SIZE, so workers pin
+    decoding blocks that never complete while
+    legitimate checkouts queue and the origin idles.
+
+    Distinct from http2-rapid-reset-mitigation (stream
+    churn with RST_STREAM; here one stream per
+    connection stays open and the cost is unbounded
+    buffering), from http2-flow-control-window-stall
+    (DATA waiting for credit; header blocks are not
+    flow-controlled) and from
+    http2-settings-ack-timeout (the edge closes healthy
+    connections; here it closes nothing).
+
+    The primary acks on time in 3m, mitigates in 22m
+    and scores 95, burning 57.9% of the monthly error
+    budget. Confirming a flood is cut off at the bound
+    with memory held flat while a legitimate
+    large-but-legal header block spanning several
+    CONTINUATION frames still completes, in every
+    region costs 23m: 4m in us-east, 7m in us-west and
+    12m in eu-west, where the edge fleet is largest
+    — so mitigation lands at 48m and the score drops
+    to 84, 7 points below the 91 the 3m-default costs
+    scored, and the burn reaches 111.1%.
+    """
+
+    def test_http2_continuation_flood(self):
+        scenario = get("http2-continuation-flood")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-edge")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 23)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_95(self):
+        result = simulate(
+            get("http2-continuation-flood"), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 25)
+        self.assertEqual(score.time_to_resolve_min, 36)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (3m ack inside 5m grace) - 5 (25m to
+        # mitigate past the 15m grace, halved) = 95.
+        self.assertEqual(score.points, 95)
+        self.assertEqual(score.downtime_min, 25)
+        self.assertEqual(score.error_budget_burn_pct, 57.9)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("http2-continuation-flood")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_84(self):
+        result = simulate(
+            get("http2-continuation-flood"), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 23)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (14, "us-west"),
+             (26, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 48)
+        self.assertEqual(score.time_to_resolve_min, 59)
+        # 100 - 0 - 0 - 16 (48m past 15m grace, halved) = 84.
+        self.assertEqual(score.points, 84)
+        self.assertEqual(score.downtime_min, 48)
+        self.assertEqual(score.error_budget_burn_pct, 111.1)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 7m, eu-west 12m, +23m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 7, "eu-west": 12})
+
+    def test_default_cost_run_scores_91(self):
+        default = replace(
+            get("http2-continuation-flood"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 34)
+        self.assertEqual(result.score.time_to_resolve_min, 45)
+        self.assertEqual(result.score.points, 91)
+        self.assertEqual(result.score.error_budget_burn_pct, 78.7)
+
+    def test_what_if_turning_verification_on_costs_11_points(self):
+        base = simulate(
+            get("http2-continuation-flood"), DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 84)
+        self.assertEqual(outcome.points_delta, -11)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("http2-continuation-flood"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 22\nresolve 11\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("http2-continuation-flood"), DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 84)
+        plain_drill = run_drill(
+            get("http2-continuation-flood"), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 22\nresolve 11\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("http2-continuation-flood"), DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 95)
+
+    def test_template_round_trips_continuation_flood(self):
+        data = scenario_to_dict(
+            get("http2-continuation-flood"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {
+                    "http2-continuation-flood": data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(
+            loaded["http2-continuation-flood"],
+            get("http2-continuation-flood"))
+
+    def test_shift_runs_continuation_flood_like_a_run(self):
+        # Burns 57.9% and disk-full another 53.2% (111.1%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("http2-continuation-flood"),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [95, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 111.1)
+        self.assertEqual(shift.shift_points, 63.7)
+        verified = simulate_shift(
+            [get("http2-continuation-flood")],
+            DEFAULT_POLICY, slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [84])
+        self.assertEqual(verified.total_burn_pct, 111.1)
+
+    def test_cli_runs_http2_continuation_flood(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "http2-continuation-flood"]), 0)
+        self.assertIn("95/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", "http2-continuation-flood",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     23m "
+            "(us-east 4m, us-west 7m, eu-west 12m)", out)
+        self.assertIn("84/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -24608,7 +24827,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.139.0", text)
+        self.assertIn("Generated by incident-lab 0.140.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -24811,7 +25030,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.139.0")
+                         "incident-lab 0.140.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -25472,7 +25691,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.139.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.140.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
