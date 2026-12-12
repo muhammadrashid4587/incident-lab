@@ -8391,6 +8391,133 @@ SCENARIOS = {
         ),
     ),
 
+    "kubernetes-admission-webhook-timeout": Scenario(
+        name="kubernetes-admission-webhook-timeout",
+        service="checkout-platform",
+        title="A validating admission webhook with failurePolicy "
+              "Fail times out on every checkout write, so deploys, "
+              "scaling and pod creation are rejected while running "
+              "workloads and kubectl reads stay green",
+        severity="critical",
+        description=(
+            "Checkout's clusters run a validating admission webhook "
+            "that enforces image provenance and resource limits on "
+            "every Pod, Deployment and StatefulSet CREATE and UPDATE "
+            "in the application namespaces. The webhook is correctly "
+            "configured to fail closed — failurePolicy is Fail, so a "
+            "write the API server cannot get reviewed is rejected "
+            "rather than admitted unchecked — with timeoutSeconds "
+            "raised to 30 during an earlier latency scare. A rollout "
+            "of the webhook itself then deadlocks it: the webhook's "
+            "own namespace was never excluded by namespaceSelector, "
+            "so when its pods restart onto a new node pool, creating "
+            "the replacement pods is itself a Pod CREATE that the API "
+            "server sends to the webhook Service, which now has no "
+            "ready endpoints, and every admission call waits the "
+            "full 30 seconds and fails. From then on every deploy, "
+            "scale-up, autoscaler action and pod replacement in the "
+            "covered namespaces is rejected with a webhook timeout, "
+            "while already-running pods keep serving checkout, "
+            "kubectl get and describe answer normally because reads "
+            "do not pass through admission, and the API server, etcd "
+            "and nodes are all healthy, so dashboards that probe "
+            "running workloads stay green. This is not "
+            "kubernetes-control-plane-outage, where the API servers "
+            "themselves are down and reads fail too — here the API "
+            "server answers promptly and only writes it must send "
+            "for review hang; and it is not "
+            "kubernetes-pdb-stuck-drain, where a PodDisruptionBudget "
+            "refuses voluntary evictions — here nothing is being "
+            "evicted and even a brand-new pod cannot be created. "
+            "The team must not flip failurePolicy to Ignore or "
+            "delete the webhook configuration to unblock deploys, "
+            "which silently admits unreviewed images and unlimited "
+            "pods, nor exclude every namespace, nor raise "
+            "timeoutSeconds further and make every write wait "
+            "longer; instead exclude the webhook's own namespace "
+            "(and other system namespaces that must recover "
+            "independently) with a narrow namespaceSelector, run "
+            "the webhook with replicas spread across zones behind "
+            "readiness checks so its Service never has zero "
+            "endpoints during a rollout, bring timeoutSeconds back "
+            "down to a few seconds with the webhook answering from "
+            "cached policy instead of a synchronous external lookup, "
+            "keep the rules scoped to the resources and operations "
+            "that need review, and alert on admission webhook "
+            "latency and timeouts by webhook name and on the "
+            "webhook Service's ready endpoint count. The primary "
+            "acks in 4m, on time against the standard policy's 5m "
+            "window, then breaks the deadlock while the impact "
+            "grows from a webhook rollout whose replacement pods "
+            "need the webhook's own approval to every covered write "
+            "timing out after 30 seconds to deploys, scaling and "
+            "pod replacement frozen cluster-wide while running "
+            "checkout pods serve on. The fix is only real once a "
+            "probe in every region proves both halves — a canary "
+            "Deployment rolls out and scales and a replacement pod "
+            "is created promptly, the webhook's own pods can restart "
+            "and scale in their excluded namespace even while the "
+            "webhook is unavailable, a non-compliant pod (unsigned "
+            "image or no resource limits) is still denied, and with "
+            "the webhook deliberately stopped a covered write still "
+            "fails closed instead of being admitted unchecked."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to roll out and scale a canary, restart
+        # the webhook's own pods in their excluded namespace,
+        # show a non-compliant pod still denied, and show a
+        # covered write still failing closed with the webhook
+        # stopped — 5m in us-east, 8m in us-west and 13m in
+        # eu-west, where the cluster fleet is largest and each
+        # cluster's webhook configuration is re-proved. The
+        # total is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If deploys, scaling and pod creation are rejected "
+            "with admission webhook timeouts while running pods "
+            "serve and kubectl reads answer, check the webhook "
+            "Service's ready endpoints — a webhook whose own "
+            "namespace is not excluded cannot create its "
+            "replacement pods, because that CREATE is sent to "
+            "the webhook itself.",
+            "Do not flip failurePolicy to Ignore, delete the "
+            "webhook configuration, or raise timeoutSeconds. "
+            "Exclude the webhook's own namespace narrowly, keep "
+            "replicas spread across zones so endpoints never "
+            "reach zero, and shorten the timeout with cached "
+            "policy answers.",
+            "Prove both halves per region — a canary rolls out "
+            "and scales and the webhook's own pods restart "
+            "while it is unavailable, a non-compliant pod is "
+            "still denied, and a covered write still fails "
+            "closed with the webhook stopped; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "A rollout of the validating admission webhook "
+            "restarts its pods, but its own namespace was never "
+            "excluded, so creating the replacement pods needs "
+            "approval from the webhook Service that now has no "
+            "ready endpoints",
+            "Every Pod, Deployment and StatefulSet write in the "
+            "covered namespaces waits the full 30-second "
+            "timeoutSeconds and is rejected under failurePolicy "
+            "Fail, while running pods serve and kubectl reads "
+            "stay green",
+            "Deploys, autoscaling and pod replacement are frozen "
+            "cluster-wide and failed pods cannot be replaced, "
+            "even though the API server, etcd, nodes and running "
+            "checkout workloads are all healthy",
+        ),
+    ),
+
 }
 
 
