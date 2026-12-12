@@ -7979,6 +7979,174 @@ SCENARIOS = {
             "the same node",
         ),
     ),
+    "tls-post-handshake-auth-failure": Scenario(
+        name="tls-post-handshake-auth-failure",
+        service="checkout-edge-tls",
+        title="An edge rollout sends TLS 1.3 post-handshake CertificateRequests to clients that never advertised post_handshake_auth, so ordinary shoppers abort after a healthy handshake while the cert-bearing synthetic stays green",
+        severity="critical",
+        description=(
+            "Checkout's edge wants step-up client-"
+            "certificate authentication only on the "
+            "partner payout path, without prompting "
+            "every shopper for a certificate during "
+            "the initial handshake, so it adopts TLS "
+            "1.3 post-handshake authentication: a "
+            "client that is willing to authenticate "
+            "later advertises the post_handshake_auth "
+            "extension in its ClientHello, and only "
+            "then may the server send a "
+            "CertificateRequest after the handshake "
+            "completes, answered by the client's "
+            "Certificate, CertificateVerify and "
+            "Finished. An edge rollout drops both "
+            "guards at once — it marks post-handshake "
+            "authentication required for every "
+            "checkout path instead of the partner "
+            "path alone, and it sends the "
+            "CertificateRequest whether or not the "
+            "client advertised the extension. "
+            "Ordinary browsers and partner terminals "
+            "that never offered post_handshake_auth "
+            "receive a handshake message they never "
+            "agreed to and abort the connection with "
+            "an unexpected_message alert just after a "
+            "handshake that itself succeeded, before "
+            "any HTTP response, while the synthetic "
+            "probe — which does advertise the "
+            "extension and carries a client "
+            "certificate — authenticates happily, so "
+            "the certificate, DNS, origin and "
+            "synthetics all stay green and the "
+            "failure looks like clients hanging up "
+            "on a healthy edge. This is not "
+            "mtls-ca-bundle-lag, where a presented "
+            "client certificate is rejected because "
+            "the trust bundle lags a CA rotation — "
+            "here most clients are never given a "
+            "lawful chance to present one; it is not "
+            "tls-hello-retry-request-cookie-failure, "
+            "where the handshake dies on the second "
+            "ClientHello before it completes — here "
+            "the handshake completes and the "
+            "connection is killed afterwards; and it "
+            "is not tls-psk-binder-failure, where the "
+            "server rejects the client's PSK proof "
+            "during the handshake — here no PSK is "
+            "involved and the server's own request "
+            "is the protocol violation. The team "
+            "must not simply turn client-certificate "
+            "authentication off everywhere and leave "
+            "the partner payout path unauthenticated, "
+            "nor tell shoppers to install "
+            "certificates, nor retry the "
+            "CertificateRequest hoping clients "
+            "tolerate it, nor fall back to TLS 1.2 "
+            "renegotiation with its own attack "
+            "surface; instead send a post-handshake "
+            "CertificateRequest only to clients that "
+            "advertised post_handshake_auth, scope "
+            "the requirement to the partner path "
+            "that needs it, send clients that need "
+            "step-up authentication but never "
+            "advertised the extension to a dedicated "
+            "mTLS hostname where the certificate is "
+            "requested in the initial handshake, and "
+            "alert on post-handshake "
+            "CertificateRequests sent, on "
+            "unexpected_message alerts, and on the "
+            "share of connections advertising the "
+            "extension so a scope change is seen "
+            "before shoppers report it. The primary "
+            "acks in 4m, on time against the "
+            "standard policy's 5m window, then "
+            "restores the extension and path guards "
+            "while the impact grows from an "
+            "over-broad post-handshake auth policy "
+            "to shoppers aborting after healthy "
+            "handshakes to checkout being unreachable "
+            "for every client that never advertised "
+            "the extension. The fix is only real "
+            "once a probe in every region proves "
+            "both halves — an ordinary client that "
+            "never advertises post_handshake_auth "
+            "completes a checkout and is sent no "
+            "CertificateRequest, a partner client "
+            "that does advertise it is challenged on "
+            "the protected path, presents its "
+            "certificate and completes, and a client "
+            "presenting no certificate or the wrong "
+            "one on that path is still refused — "
+            "the check takes 4m in us-east, 7m in "
+            "us-west and 12m in eu-west, where the "
+            "partner terminal fleet is largest and "
+            "both the advertising and "
+            "non-advertising client classes have to "
+            "be probed pool by pool before the "
+            "region is declared fixed."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show a client that never advertised
+        # post_handshake_auth checks out with no
+        # CertificateRequest sent, a partner client that did
+        # advertise it is challenged on the protected path
+        # and completes, and a missing or wrong certificate
+        # there is still refused — 4m in us-east, 7m in
+        # us-west and 12m in eu-west, where the partner
+        # terminal fleet is largest. The total is 23m, 14m
+        # more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If the handshake completes and clients "
+            "then abort with unexpected_message "
+            "while a cert-bearing synthetic stays "
+            "green, check whether the edge is "
+            "sending post-handshake "
+            "CertificateRequests to clients that "
+            "never advertised post_handshake_auth "
+            "— the extension is the client's "
+            "consent to be asked later.",
+            "Do not disable client-certificate "
+            "authentication everywhere, tell "
+            "shoppers to install certificates, or "
+            "fall back to TLS 1.2 renegotiation. "
+            "Ask only clients that advertised the "
+            "extension, scope the requirement to "
+            "the partner path, and route the rest "
+            "to a dedicated mTLS hostname.",
+            "Prove both halves per region — a "
+            "non-advertising client checks out "
+            "with no CertificateRequest, an "
+            "advertising partner client is "
+            "challenged and completes, and a "
+            "missing or wrong certificate is "
+            "refused; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An edge rollout requires TLS 1.3 "
+            "post-handshake authentication on every "
+            "checkout path and drops the check that "
+            "the client advertised "
+            "post_handshake_auth",
+            "Shoppers who never advertised the "
+            "extension receive a CertificateRequest "
+            "after a healthy handshake and abort "
+            "with unexpected_message, while the "
+            "cert-bearing synthetic advertises it "
+            "and stays green",
+            "Checkout is unreachable for every "
+            "client that never advertised "
+            "post_handshake_auth, even though the "
+            "certificate, DNS and origin are all "
+            "healthy",
+        ),
+    ),
 }
 
 
