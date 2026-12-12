@@ -7139,6 +7139,136 @@ SCENARIOS = {
             "out",
         ),
     ),
+    "dns-ds-record-mismatch": Scenario(
+        name="dns-ds-record-mismatch",
+        service="checkout-edge-dns",
+        title="Checkout's KSK rollover removes the old key before the parent zone's DS record is updated, so validating resolvers mark the zone bogus and return SERVFAIL while non-validating clients and authoritative checks stay green",
+        severity="critical",
+        description=(
+            "A key-signing-key rollover for checkout's "
+            "DNS zone publishes the new KSK in the "
+            "child zone's DNSKEY set and removes the "
+            "old KSK, but the DS record in the parent "
+            "zone still holds only the digest of the "
+            "old KSK — the registrar update that "
+            "should have added a DS record matching "
+            "the new key's key tag, algorithm and "
+            "digest was never submitted. A validating "
+            "resolver follows the chain of trust from "
+            "the root through the parent, finds a DS "
+            "record that matches no DNSKEY the child "
+            "serves, and correctly marks every answer "
+            "bogus, returning SERVFAIL before any "
+            "connection is attempted. The authoritative "
+            "servers answer every query, the records "
+            "and signatures in the zone are valid, and "
+            "non-validating resolvers and synthetics "
+            "that query the authoritative servers "
+            "directly stay green, so checkout fails "
+            "only for shoppers whose resolvers "
+            "validate. This is not "
+            "dnssec-signature-expiry, where the "
+            "zone's RRSIGs lapse and signatures no "
+            "longer verify — here every signature is "
+            "fresh and the parent's pointer to the "
+            "key is what is stale; it is not "
+            "dns-caa-issuance-block, where DNS policy "
+            "refuses a certificate — here no "
+            "certificate is involved and resolution "
+            "itself fails; and it is not dns-outage, "
+            "where lookups fail for everyone — here "
+            "only validating resolvers fail, which is "
+            "what masks the outage. The team must not "
+            "delete the DS record or disable DNSSEC "
+            "permanently and downgrade the zone to an "
+            "insecure delegation to make the errors "
+            "stop, nor tell shoppers to switch to a "
+            "non-validating resolver, nor just flush "
+            "caches while the parent still points at "
+            "a key the child no longer serves; "
+            "instead restore the old KSK alongside "
+            "the new one as the immediate mitigation "
+            "or submit the DS record for the new KSK "
+            "to the parent, keep both keys and both "
+            "DS records published through the overlap "
+            "until the old DS and DNSKEY TTLs expire, "
+            "verify the full chain of trust from the "
+            "root, and gate future rollovers on the "
+            "parent DS answer matching a served "
+            "DNSKEY before the old key is retired, "
+            "with alerts on bogus-validation rates "
+            "from public validating resolvers. The "
+            "primary acks in 3m, on time against the "
+            "standard policy's 5m window, then "
+            "restores the chain of trust while the "
+            "impact grows from validating resolvers "
+            "returning SERVFAIL to shoppers behind "
+            "them unable to reach checkout at all "
+            "while non-validating traffic masks the "
+            "outage. The fix is only real once a "
+            "probe in every region proves both halves "
+            "— a validating resolver returns the "
+            "checkout answer with the AD bit set and "
+            "a checkout completes through it, the "
+            "parent DS digest matches a DNSKEY the "
+            "child serves, and a deliberately bogus "
+            "test name is still rejected with "
+            "SERVFAIL rather than waved through — "
+            "the check takes 4m in us-east, 8m in "
+            "us-west and 14m in eu-west, where "
+            "resolvers hold the parent zone's old DS "
+            "answer longest on its TTL."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=27,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to resolve checkout through a validating
+        # resolver, show the AD bit and a completed checkout,
+        # match the parent DS digest against a served DNSKEY,
+        # and show a deliberately bogus name is still rejected
+        # — 4m in us-east, 8m in us-west and 14m in eu-west,
+        # where resolvers hold the old DS answer longest. The
+        # total is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 14,
+        },
+        hints=(
+            "If only some shoppers get SERVFAIL while "
+            "the authoritative zone answers fine, "
+            "resolve through a validating resolver "
+            "and compare the parent zone's DS digest, "
+            "key tag and algorithm against the "
+            "DNSKEY set the child actually serves.",
+            "Do not delete the DS record or disable "
+            "DNSSEC to stop the errors — restore the "
+            "old KSK alongside the new one or submit "
+            "the new DS to the parent, and keep both "
+            "published until the old TTLs expire.",
+            "Prove both halves per region — a "
+            "validating resolver returns checkout "
+            "with the AD bit and a checkout "
+            "completes, and a deliberately bogus "
+            "name is still rejected; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "Checkout's KSK rollover removes the old "
+            "key while the parent zone's DS record "
+            "still points only at it, so validating "
+            "resolvers mark the zone bogus",
+            "Shoppers behind validating resolvers "
+            "get SERVFAIL before any connection "
+            "while non-validating clients and "
+            "authoritative synthetics stay green",
+            "Checkout is unreachable for a growing "
+            "share of shoppers even though the zone, "
+            "its signatures and the origin are all "
+            "healthy",
+        ),
+    ),
 }
 
 
