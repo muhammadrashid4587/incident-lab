@@ -8147,6 +8147,130 @@ SCENARIOS = {
             "healthy",
         ),
     ),
+    "http2-settings-ack-timeout": Scenario(
+        name="http2-settings-ack-timeout",
+        service="checkout-edge",
+        title="An edge rollout discards empty-payload HTTP/2 SETTINGS acknowledgements, so healthy long-lived checkout connections that did acknowledge a lowered stream limit are closed with GOAWAY SETTINGS_TIMEOUT while short-lived synthetics stay green",
+        severity="critical",
+        description=(
+            "Checkout's HTTP/2 edge lowers MAX_CONCURRENT_STREAMS "
+            "with a mid-connection SETTINGS frame whenever a pool "
+            "drains for a deploy, so clients stop opening new streams "
+            "on connections that are about to go away while in-flight "
+            "checkouts finish. HTTP/2 requires the peer to answer "
+            "every SETTINGS frame with a SETTINGS frame carrying the "
+            "ACK flag and an empty payload, and an endpoint that "
+            "sends SETTINGS and receives no acknowledgement within a "
+            "reasonable time may close the connection with GOAWAY and "
+            "the SETTINGS_TIMEOUT error code. An edge rollout "
+            "refactors the frame handler so an empty payload returns "
+            "early as a no-op before the ACK flag is examined — which "
+            "is exactly the shape of a lawful SETTINGS "
+            "acknowledgement — so clients do acknowledge the new "
+            "limit, but the edge never records it, its "
+            "pending-settings timer keeps running, and when the timer "
+            "expires it sends GOAWAY SETTINGS_TIMEOUT and tears down "
+            "healthy multiplexed connections, refusing or resetting "
+            "the checkouts still in flight on them. Fresh short-lived "
+            "synthetic connections finish and close before any "
+            "drain-time SETTINGS update is sent to them, and HTTP/1.1 "
+            "clients never see SETTINGS at all, so TLS, DNS, origin "
+            "and synthetics stay green while long-lived browser and "
+            "partner connections die on a timer that looks like "
+            "clients ignoring the protocol. This is not "
+            "http2-rapid-reset-mitigation, where attackers churn "
+            "streams with RST_STREAM and burn CPU — here clients "
+            "behave lawfully and the edge misreads their "
+            "acknowledgement; it is not "
+            "tls-alpn-negotiation-mismatch, where HTTP/2 is never "
+            "negotiated — here it is negotiated and streams run until "
+            "the timer fires; and it is not "
+            "http3-quic-connection-migration-failure, where a network "
+            "switch strands QUIC state — here nothing moves and the "
+            "connection is closed by the server itself. The team must "
+            "not disable the SETTINGS timeout and lose the only "
+            "signal that a peer applied new limits, nor resend "
+            "SETTINGS hoping for a different answer, nor force every "
+            "client down to HTTP/1.1 and give up multiplexing, nor "
+            "tell clients to acknowledge twice; instead examine the "
+            "ACK flag before the empty-payload early return, clear "
+            "the pending-settings timer when the acknowledgement "
+            "arrives, keep at most the outstanding SETTINGS the "
+            "protocol allows, and alert on SETTINGS frames sent, "
+            "acknowledgements recorded, pending-settings age and "
+            "GOAWAY frames by error code so a gap between sent and "
+            "acknowledged is seen before connections drop. The "
+            "primary acks in 3m, on time against the standard "
+            "policy's 5m window, then restores the ACK handling while "
+            "the impact grows from a frame handler that discards "
+            "empty-payload acknowledgements to healthy connections "
+            "receiving GOAWAY SETTINGS_TIMEOUT to long-lived checkout "
+            "connections being torn down on every pool drain. The fix "
+            "is only real once a probe in every region proves both "
+            "halves — a long-lived connection that receives a lowered "
+            "MAX_CONCURRENT_STREAMS, acknowledges it and stays open "
+            "past the old timeout while a checkout completes on it, a "
+            "client that never acknowledges is still closed with "
+            "GOAWAY SETTINGS_TIMEOUT, and a SETTINGS acknowledgement "
+            "carrying a payload is still rejected as a frame-size "
+            "error — the check takes 5m in us-east, 8m in us-west and "
+            "13m in eu-west, where the partner long-lived connection "
+            "pool is largest and each pool has to be held past the "
+            "old timeout before the region is declared fixed."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to hold a long-lived connection past
+        # the old timeout after it acknowledges a lowered
+        # MAX_CONCURRENT_STREAMS and completes a checkout,
+        # show a client that never acknowledges still gets
+        # GOAWAY SETTINGS_TIMEOUT, and show an ACK carrying
+        # a payload is still rejected — 5m in us-east, 8m
+        # in us-west and 13m in eu-west, where the partner
+        # long-lived connection pool is largest. The total
+        # is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If healthy HTTP/2 connections receive GOAWAY "
+            "SETTINGS_TIMEOUT after a drain-time SETTINGS update "
+            "while short-lived synthetics stay green, check whether "
+            "the frame handler records SETTINGS acknowledgements at "
+            "all — a lawful ACK is an empty payload with the ACK flag "
+            "set, so an empty-payload early return discards exactly "
+            "the frame that clears the timer.",
+            "Do not disable the SETTINGS timeout, resend SETTINGS, or "
+            "force clients to HTTP/1.1. Examine the ACK flag before "
+            "the empty-payload return, clear the pending-settings "
+            "timer on acknowledgement, and alert on "
+            "sent-versus-acknowledged SETTINGS and GOAWAY error "
+            "codes.",
+            "Prove both halves per region — an acknowledging "
+            "long-lived connection survives past the old timeout and "
+            "checks out, a client that never acknowledges still gets "
+            "GOAWAY SETTINGS_TIMEOUT, and an ACK carrying a payload "
+            "is still rejected; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An edge rollout makes the HTTP/2 frame handler return "
+            "early on empty payloads, discarding lawful SETTINGS "
+            "acknowledgements before their ACK flag is examined",
+            "Long-lived connections that acknowledged a lowered "
+            "MAX_CONCURRENT_STREAMS are closed with GOAWAY "
+            "SETTINGS_TIMEOUT when the pending-settings timer "
+            "expires, while short-lived synthetics finish before any "
+            "update and stay green",
+            "Checkout connections are torn down on every pool drain "
+            "and in-flight streams are refused or reset, even though "
+            "clients, TLS, DNS and origin are all healthy",
+        ),
+    ),
+
 }
 
 
