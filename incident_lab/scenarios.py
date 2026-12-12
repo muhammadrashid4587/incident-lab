@@ -6387,6 +6387,143 @@ SCENARIOS = {
             "the app finally re-handshakes",
         ),
     ),
+    "tls-early-data-replay": Scenario(
+        name="tls-early-data-replay",
+        service="checkout-edge",
+        title="TLS 1.3 0-RTT early data is accepted for non-idempotent checkout POSTs with no shared anti-replay cache across edge nodes, so a captured early-data request replayed to another node or region creates a duplicate order and charge while ordinary handshakes stay healthy",
+        severity="critical",
+        description=(
+            "A checkout-edge performance change enables "
+            "TLS 1.3 0-RTT early data so returning clients "
+            "can send their first HTTP request in the "
+            "ClientHello flight, before the handshake "
+            "completes. Early data is not replay-protected "
+            "by TLS itself: anyone who captures that flight "
+            "can resend it, and the server cannot tell the "
+            "replay from the original unless it enforces "
+            "its own anti-replay checks. Here the edge "
+            "accepts early data for every method, including "
+            "non-idempotent POST /checkout, forwards it to "
+            "the origin without an Early-Data signal the "
+            "origin acts on, and keeps no shared strike "
+            "register or single-use ticket check across "
+            "nodes — so the same captured flight replayed "
+            "to a different node, or another region, is "
+            "decrypted and executed again, creating a "
+            "second order and a second charge for a "
+            "shopper who clicked once. Ordinary 1-RTT "
+            "handshakes, certificates and synthetic "
+            "checkouts, which never send early data, stay "
+            "healthy, and each duplicate looks like a "
+            "legitimate authenticated request, so the "
+            "first signal is shoppers and support reporting "
+            "double charges with two order numbers. This "
+            "is not idempotency-key-collision, where two "
+            "distinct orders share one key and the second "
+            "is suppressed — here one genuine request is "
+            "executed twice because the transport replay "
+            "was never detected; it is not "
+            "oauth-refresh-token-reuse-detection, where a "
+            "retired token presented again revokes a "
+            "family and logs users out — here nothing is "
+            "revoked and the replay succeeds; it is not "
+            "tls-session-ticket-key-staleness, where "
+            "resumption tickets are encrypted under a "
+            "stale exposed key — here tickets and keys are "
+            "current, the accepted early data is the hole; "
+            "and it is not webhook-retry-dedup-failure, "
+            "where our own dispatcher retries without a "
+            "dedup key — here an outside party replays a "
+            "captured flight we chose to accept early. The "
+            "team must not disable TLS 1.3 or session "
+            "resumption wholesale, because 1-RTT resumption "
+            "is not the problem, nor trust a client-supplied "
+            "nonce or timestamp in early data, because a "
+            "replay copies those too, nor treat refunding "
+            "duplicates as the fix while the replay path "
+            "stays open; instead reject or defer early data "
+            "for non-idempotent requests — only safe, "
+            "idempotent requests may ride 0-RTT, and the "
+            "origin answers 425 Too Early for anything "
+            "else forwarded with Early-Data — enforce a "
+            "shared anti-replay strike register and "
+            "single-use tickets with a tight ticket-age "
+            "window across every node and region, require "
+            "server-checked idempotency keys on checkout "
+            "POSTs as defence in depth, and audit and "
+            "refund the duplicate orders already created. "
+            "The primary acks in 4m, on time against the "
+            "standard policy's 5m window, then turns off "
+            "early data for non-idempotent checkout while "
+            "the impact grows from a captured 0-RTT "
+            "checkout flight being replayable to duplicate "
+            "orders landing on other nodes and regions to "
+            "double charges reaching shoppers and support. "
+            "The fix is only real once a probe in every "
+            "region proves both halves — the same captured "
+            "early-data checkout flight replayed to a "
+            "different node is rejected or answered 425 "
+            "and creates no second order, a safe idempotent "
+            "request may still use early data or fall back "
+            "cleanly to 1-RTT, and an ordinary 1-RTT "
+            "checkout still completes exactly once — the "
+            "check takes 5m in us-east, 9m in us-west and "
+            "14m in eu-west, where the strike register has "
+            "to be proven shared across the data-residency "
+            "shards before a cross-region replay can be "
+            "trusted to fail."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to replay a captured early-data
+        # checkout flight at a different node and show no
+        # second order, show a safe request still works,
+        # and show an ordinary 1-RTT checkout completes
+        # exactly once — 5m in us-east, 9m in us-west and
+        # 14m in eu-west, where the strike register must
+        # be proven shared across data-residency shards.
+        # The total is 28m, 19m more than the 9m
+        # default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            "If shoppers report double charges with two "
+            "order numbers while handshakes and synthetics "
+            "stay green, check what rode 0-RTT: count "
+            "accepted early data by method — non-idempotent "
+            "POSTs accepted in the ClientHello flight can "
+            "be replayed verbatim to another node.",
+            "Do not disable TLS 1.3 or resumption wholesale "
+            "and do not trust a client nonce copied by the "
+            "replay — reject or 425 early data for "
+            "non-idempotent requests, share a strike "
+            "register and single-use tickets across nodes, "
+            "and keep server-checked idempotency keys.",
+            "Prove both halves per region — a captured "
+            "early-data checkout replayed to a different "
+            "node creates no second order, a safe request "
+            "still works, and an ordinary 1-RTT checkout "
+            "completes exactly once; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The edge accepts TLS 1.3 0-RTT early data "
+            "for non-idempotent checkout POSTs with no "
+            "shared anti-replay cache, so a captured "
+            "ClientHello flight can be replayed",
+            "Replays landing on a different node or "
+            "region decrypt and execute again, creating "
+            "duplicate orders while ordinary handshakes "
+            "and synthetic checkouts stay healthy",
+            "Double charges reach shoppers who clicked "
+            "once, and support reports pair two order "
+            "numbers with a single genuine checkout",
+        ),
+    ),
 }
 
 
