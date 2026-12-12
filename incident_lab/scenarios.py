@@ -7828,6 +7828,157 @@ SCENARIOS = {
             "probe the softer staging targets it named",
         ),
     ),
+    "tls-hello-retry-request-cookie-failure": Scenario(
+        name="tls-hello-retry-request-cookie-failure",
+        service="checkout-edge-tls",
+        title="An edge rollout seals HelloRetryRequest cookies with per-node keys, so clients that need a second ClientHello fail when it lands on a different node while browsers stay green",
+        severity="critical",
+        description=(
+            "Checkout's edge prefers a TLS 1.3 group "
+            "that some partner terminals list in "
+            "supported_groups but do not send a "
+            "key_share for, so the server answers "
+            "their first ClientHello with a "
+            "HelloRetryRequest naming the group it "
+            "wants. To stay stateless across that "
+            "retry, the edge puts the handshake state "
+            "it must recover — including the transcript "
+            "hash of the first ClientHello — into the "
+            "cookie extension of the HelloRetryRequest, "
+            "sealed with an authenticated-encryption "
+            "key, and the client must echo that cookie "
+            "verbatim in its second ClientHello. An "
+            "edge rollout generates that cookie key "
+            "per process at startup instead of loading "
+            "the shared fleet key, so the node that "
+            "issues the cookie is routinely not the "
+            "node the load balancer sends the second "
+            "ClientHello to, and the receiving node "
+            "cannot open a cookie sealed by its "
+            "neighbour: it aborts with an "
+            "illegal_parameter alert and the handshake "
+            "never completes. Browsers, which send a "
+            "key_share for the preferred group up "
+            "front, never trigger a HelloRetryRequest "
+            "at all, so the certificate, DNS, origin "
+            "and browser synthetics all stay green "
+            "while the affected terminals fail "
+            "deterministically on every connection — "
+            "and retrying only helps when both hellos "
+            "happen to land on the same node, which "
+            "makes the failure look intermittent in "
+            "aggregate. This is not "
+            "tls-psk-binder-failure, where a PSK binder "
+            "HMAC is verified with the wrong hash — "
+            "here no PSK is involved and the cookie "
+            "itself cannot be opened; it is not "
+            "tls-alpn-negotiation-mismatch, where the "
+            "handshake dies on no_application_protocol "
+            "before any retry — here ALPN is fine and "
+            "the first hello is answered, not refused; "
+            "and it is not "
+            "tls-session-ticket-key-rotation-failure, "
+            "where resumption tickets stop working — "
+            "here full handshakes from one client "
+            "class never finish. The team must not "
+            "accept cookies it cannot open or ignore "
+            "cookie validation, since the sealed state "
+            "is what binds the second ClientHello to "
+            "the first and proves the client received "
+            "the retry, nor send the state in "
+            "plaintext, nor pin clients to one node "
+            "and give up anycast failover, nor simply "
+            "drop the preferred group and silently "
+            "downgrade every client to whatever "
+            "key_share it guessed; instead load one "
+            "shared cookie key fleet-wide from the "
+            "secret manager, stamp a key identifier "
+            "into the cookie so rotation can accept "
+            "the previous key while new cookies are "
+            "sealed with the current one, confirm "
+            "every worker and region picked the shared "
+            "key up, and alert on the "
+            "HelloRetryRequest rate and on cookie "
+            "validation failures so a key mismatch is "
+            "seen before terminals report it. The "
+            "primary acks in 3m, on time against the "
+            "standard policy's 5m window, then ships "
+            "the shared key while the impact grows "
+            "from per-node cookie keys to second "
+            "ClientHellos dying on neighbouring nodes "
+            "to the terminal fleet being unable to "
+            "open checkout connections at all. The fix "
+            "is only real once a probe in every region "
+            "proves both halves — a client that offers "
+            "the preferred group without a key_share "
+            "gets a HelloRetryRequest, echoes the "
+            "cookie, and completes the handshake and a "
+            "checkout even when its second ClientHello "
+            "is deliberately routed to a different "
+            "node, a tampered cookie is still "
+            "rejected, and an ordinary browser hello "
+            "still completes without a retry — the "
+            "check takes 5m in us-east, 8m in us-west "
+            "and 12m in eu-west, where the shared key "
+            "reaches the last anycast pool late and "
+            "the cross-node retry has to be re-proved "
+            "pool by pool before the region is "
+            "declared fixed."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show a HelloRetryRequest cookie
+        # echoed to a different node still completes the
+        # handshake and a checkout, a tampered cookie is
+        # still rejected, and an ordinary browser hello
+        # completes without a retry — 5m in us-east, 8m in
+        # us-west and 12m in eu-west, where the shared key
+        # reaches the last anycast pool late. The total is
+        # 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If browsers stay green but one client "
+            "class dies after a HelloRetryRequest with "
+            "illegal_parameter, check whether the "
+            "cookie was sealed with a per-node key — "
+            "the second ClientHello lands wherever "
+            "the load balancer sends it, and that node "
+            "must be able to open the cookie.",
+            "Do not accept cookies you cannot open, "
+            "send the state in plaintext, pin clients "
+            "to one node, or drop the preferred group "
+            "and downgrade everyone. Load one shared "
+            "cookie key fleet-wide, stamp a key id in "
+            "the cookie, and accept the previous key "
+            "through rotation.",
+            "Prove both halves per region — a retried "
+            "hello routed to a different node "
+            "completes and checks out, a tampered "
+            "cookie is rejected, and a browser hello "
+            "needs no retry; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An edge rollout generates the "
+            "HelloRetryRequest cookie key per process "
+            "instead of loading the shared fleet key",
+            "Clients that need a HelloRetryRequest "
+            "echo the cookie in a second ClientHello "
+            "that lands on a neighbouring node, which "
+            "cannot open it and aborts the handshake, "
+            "while browsers never trigger a retry and "
+            "stay green",
+            "The partner terminal fleet cannot open "
+            "checkout connections at all, succeeding "
+            "only when both hellos happen to land on "
+            "the same node",
+        ),
+    ),
 }
 
 

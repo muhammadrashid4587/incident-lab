@@ -21768,6 +21768,240 @@ class TestDnsAxfrZoneTransferExposureScenario(
         self.assertIn("83/100", out)
 
 
+class TestTlsHelloRetryRequestCookieFailureScenario(
+        unittest.TestCase):
+    """tls-hello-retry-request-cookie-failure: an edge
+    rollout seals HelloRetryRequest cookies with
+    per-node keys, so a client that must echo the
+    cookie in a second ClientHello fails with
+    illegal_parameter when that hello lands on a
+    different node, while browsers that send the
+    preferred key_share up front never retry and stay
+    green.
+
+    Distinct from tls-psk-binder-failure (a PSK binder
+    HMAC verified with the wrong hash; here no PSK is
+    involved and the cookie cannot be opened), from
+    tls-alpn-negotiation-mismatch (the handshake dies
+    on no_application_protocol before any retry; here
+    the first hello is answered with a retry) and
+    from tls-session-ticket-key-rotation-failure
+    (resumption tickets stop working; here full
+    handshakes from one client class never finish).
+
+    The primary acks on time in 3m, mitigates in 26m
+    and scores 93, burning 67.1% of the monthly error
+    budget. Confirming that a retried hello routed to
+    a different node completes and checks out, a
+    tampered cookie is still rejected, and a browser
+    hello needs no retry, in every region costs 25m:
+    5m in us-east, 8m in us-west and 12m in eu-west,
+    where the shared key reaches the last anycast
+    pool late — so mitigation lands at 54m and the
+    score drops to 81, 8 points below the 89 the
+    3m-default costs scored, and the burn reaches
+    125.0%.
+    """
+
+    def test_tls_hello_retry_request_cookie_failure(self):
+        scenario = get(
+            "tls-hello-retry-request-cookie-failure")
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service,
+                         "checkout-edge-tls")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 8,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 25)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_93(self):
+        result = simulate(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 29)
+        self.assertEqual(score.time_to_resolve_min, 43)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (3m ack inside 5m grace) - 7 (29m to
+        # mitigate past the 15m grace, halved) = 93.
+        self.assertEqual(score.points, 93)
+        self.assertEqual(score.downtime_min, 29)
+        self.assertEqual(score.error_budget_burn_pct, 67.1)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get("tls-hello-retry-request-cookie-failure")
+                 .impact_stages[:1]))
+
+    def test_verified_per_region_scores_81(self):
+        result = simulate(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 25)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 8,
+                          "eu-west": 12})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(8, "us-east"), (16, "us-west"),
+             (28, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (5m)",
+             "fix confirmed in us-west (8m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 54)
+        self.assertEqual(score.time_to_resolve_min, 68)
+        # 100 - 0 - 0 - 19 (54m past 15m grace, halved) = 81.
+        self.assertEqual(score.points, 81)
+        self.assertEqual(score.downtime_min, 54)
+        self.assertEqual(score.error_budget_burn_pct, 125.0)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 5m, us-west 8m, eu-west 12m, +25m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 5, "us-west": 8, "eu-west": 12})
+
+    def test_default_cost_run_scores_89(self):
+        default = replace(
+            get("tls-hello-retry-request-cookie-failure"),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 38)
+        self.assertEqual(result.score.time_to_resolve_min, 52)
+        self.assertEqual(result.score.points, 89)
+        self.assertEqual(result.score.error_budget_burn_pct, 88.0)
+
+    def test_what_if_turning_verification_on_costs_12_points(self):
+        base = simulate(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 81)
+        self.assertEqual(outcome.points_delta, -12)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 26\nresolve 14\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 81)
+        plain_drill = run_drill(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 26\nresolve 14\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(
+            get("tls-hello-retry-request-cookie-failure"),
+            DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 93)
+
+    def test_template_round_trips_cookie_failure(self):
+        data = scenario_to_dict(
+            get("tls-hello-retry-request-cookie-failure"))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 5, "us-west": 8,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {
+                    "tls-hello-retry-request-cookie-failure":
+                    data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(
+            loaded["tls-hello-retry-request-cookie-failure"],
+            get("tls-hello-retry-request-cookie-failure"))
+
+    def test_shift_runs_cookie_failure_like_a_run(self):
+        # Burns 67.1% and disk-full another 53.3% (120.4%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get("tls-hello-retry-request-cookie-failure"),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [93, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 120.4)
+        self.assertEqual(shift.shift_points, 63.0)
+        verified = simulate_shift(
+            [get("tls-hello-retry-request-cookie-failure")],
+            DEFAULT_POLICY, slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [81])
+        self.assertEqual(verified.total_burn_pct, 125.0)
+
+    def test_cli_runs_tls_hello_retry_request_cookie_failure(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run",
+                "tls-hello-retry-request-cookie-failure"]), 0)
+        self.assertIn("93/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run",
+                "tls-hello-retry-request-cookie-failure",
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     25m "
+            "(us-east 5m, us-west 8m, eu-west 12m)", out)
+        self.assertIn("81/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -22989,7 +23223,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.132.0", text)
+        self.assertIn("Generated by incident-lab 0.133.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -23192,7 +23426,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.132.0")
+                         "incident-lab 0.133.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -23853,7 +24087,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.132.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.133.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
