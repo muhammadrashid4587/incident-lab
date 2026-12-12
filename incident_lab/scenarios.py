@@ -8518,6 +8518,164 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-priority-starvation": Scenario(
+        name="http2-priority-starvation",
+        service="checkout-edge",
+        title="Strict HTTP/2 priority scheduling at the edge "
+              "lets a partner's bulk streams, all claiming the "
+              "highest urgency, starve checkout streams "
+              "indefinitely on shared upstream connections "
+              "while the connections, origin and synthetics "
+              "stay green",
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections and forwards their requests over a "
+            "small pool of shared upstream HTTP/2 connections "
+            "to the origin, so the scheduler that picks which "
+            "ready stream's DATA frames to write next on each "
+            "upstream connection decides whose response moves. "
+            "HTTP/2 extensible priorities (RFC 9218) let a "
+            "client label a stream with an urgency from 0 "
+            "(highest) to 7 (lowest), defaulting to 3, plus "
+            "an incremental flag — but the signal is advisory: "
+            "a server may reclassify or disregard it. An edge "
+            "rollout replaces weighted fair queuing with "
+            "strict-priority scheduling that honours "
+            "client-supplied urgency verbatim, with no aging, "
+            "no per-tenant fairness and no cap on any class. "
+            "A partner catalog-sync SDK marks every one of "
+            "its large, uncacheable export and image "
+            "responses Priority: u=0 and opens a fresh stream "
+            "as each one finishes, so there is always u=0 "
+            "DATA ready to send. Checkout authorize and "
+            "confirm responses, at the default u=3, are "
+            "ready too and their flow-control windows are "
+            "open — but the scheduler always finds a "
+            "higher-urgency stream first, so the checkout "
+            "streams are never picked and hang until the "
+            "client times out and resets them, for as long "
+            "as the bulk load keeps replenishing itself. The "
+            "connections look healthy throughout: PING and "
+            "SETTINGS are acknowledged, WINDOW_UPDATE frames "
+            "flow, bulk throughput is excellent, the origin "
+            "has spare capacity, and the synthetic checkout, "
+            "running alone with no bulk competition, "
+            "completes normally, as do HTTP/1.1 clients. "
+            "This is not http2-flow-control-window-stall, "
+            "where the sender lawfully waits because "
+            "flow-control credit is exhausted — here credit "
+            "is available and the DATA is ready, it is just "
+            "never scheduled; it is not "
+            "http2-rapid-reset-mitigation, where attackers "
+            "churn streams with RST_STREAM — here streams "
+            "are long-lived and honest, just mislabelled and "
+            "endless; and it is not "
+            "http2-settings-ack-timeout, where the edge "
+            "actively closes connections with GOAWAY — here "
+            "nothing is closed and the starved streams sit "
+            "open and idle. The team must not disable "
+            "prioritisation altogether, which makes critical "
+            "checkout assets compete byte-for-byte with "
+            "images and regresses page load, nor mark "
+            "everything u=0 (priority inflation leaves "
+            "checkout queueing behind the same bulk bytes "
+            "with no signal left), nor raise "
+            "MAX_CONCURRENT_STREAMS, add upstream connections "
+            "or bandwidth and let more bulk fill them, nor "
+            "block the partner or force HTTP/1.1; instead "
+            "treat client urgency as advisory and clamp what "
+            "unauthenticated and bulk tenants may claim, "
+            "classify interactive checkout traffic "
+            "server-side, schedule with weighted fair queuing "
+            "or deficit round robin across urgency classes "
+            "and tenants, age waiting streams so none can "
+            "wait forever, guarantee interactive traffic a "
+            "minimum share and cap the bulk class's share, "
+            "respect the incremental flag when interleaving, "
+            "and alert on the age of the oldest "
+            "ready-but-unsent stream by urgency and tenant "
+            "and on bytes sent per class. The primary acks "
+            "in 3m, on time against the standard policy's 5m "
+            "window, then restores fair scheduling while the "
+            "impact grows from a scheduler that trusts "
+            "client urgency verbatim to checkout streams "
+            "ready but never picked behind replenishing u=0 "
+            "bulk to shoppers timing out on every shared "
+            "upstream connection while bulk throughput and "
+            "synthetics stay green. The fix is only real "
+            "once a probe in every region proves both halves "
+            "under sustained u=0 bulk load — a checkout "
+            "authorize stream completes within its bound and "
+            "the oldest waiting stream's age stays bounded, "
+            "bulk transfers still progress at their capped "
+            "share rather than stopping, a critical asset is "
+            "still scheduled ahead of an image, and a bulk "
+            "client claiming u=0 is clamped or reclassified "
+            "instead of taking the whole connection."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=22,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to drive sustained u=0 bulk load and
+        # show a checkout stream completing within its bound
+        # with the oldest waiting stream's age bounded, bulk
+        # still progressing at its capped share, a critical
+        # asset still ahead of an image, and a bulk client
+        # claiming u=0 clamped — 5m in us-east, 8m in
+        # us-west and 12m in eu-west, where the partner
+        # export fleet is largest and each upstream pool is
+        # re-proved. The total is 25m, 16m more than the
+        # 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If checkout streams hang open and idle while "
+            "bulk throughput is excellent and PING, SETTINGS "
+            "and WINDOW_UPDATE all flow, check the age of "
+            "the oldest ready-but-unsent stream by urgency "
+            "— strict-priority scheduling with no aging "
+            "starves default-urgency streams for as long as "
+            "higher-urgency DATA keeps arriving.",
+            "Do not disable prioritisation, mark everything "
+            "u=0, or add streams, connections or bandwidth "
+            "for the bulk load to fill. Client urgency is "
+            "advisory: clamp bulk tenants, classify checkout "
+            "server-side, and schedule with weighted fair "
+            "queuing, aging and a capped bulk share.",
+            "Prove both halves per region under sustained "
+            "u=0 bulk load — checkout completes within its "
+            "bound and waiting-stream age stays bounded, "
+            "bulk still progresses at its capped share, "
+            "critical assets stay ahead of images, and a "
+            "bulk u=0 claim is clamped; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An edge rollout replaces weighted fair queuing "
+            "with strict-priority HTTP/2 scheduling that "
+            "honours client-supplied urgency verbatim, with "
+            "no aging, per-tenant fairness or class cap, "
+            "while a partner catalog-sync SDK labels every "
+            "bulk export stream u=0, the highest urgency",
+            "Checkout authorize and confirm streams at the "
+            "default u=3 are ready with flow-control windows "
+            "open, but the scheduler always finds "
+            "replenishing u=0 bulk DATA first, so checkout "
+            "streams are never picked, even though PING, "
+            "SETTINGS and WINDOW_UPDATE flow normally",
+            "Shoppers time out and reset starved checkout "
+            "streams on every shared upstream connection "
+            "while bulk throughput is excellent, the origin "
+            "has spare capacity, HTTP/1.1 clients are "
+            "unaffected and the lone synthetic checkout "
+            "stays green",
+        ),
+    ),
+
 }
 
 
