@@ -7549,6 +7549,151 @@ SCENARIOS = {
             "all healthy",
         ),
     ),
+    "tls-psk-binder-failure": Scenario(
+        name="tls-psk-binder-failure",
+        service="checkout-edge-tls",
+        title="An edge cipher-suite change makes checkout verify partner terminals' TLS 1.3 PSK binders with the wrong hash, so every PSK handshake aborts while certificate-based browsers stay green",
+        severity="critical",
+        description=(
+            "Partner checkout terminals authenticate to "
+            "checkout's edge with an external TLS 1.3 "
+            "pre-shared key instead of a client certificate: "
+            "each terminal offers its PSK identity in the "
+            "pre_shared_key extension, last in the "
+            "ClientHello, with a binder — an HMAC, keyed "
+            "from the PSK, over the transcript of the "
+            "partial ClientHello up to the binders — that "
+            "proves it holds the PSK and binds that proof "
+            "to this exact handshake. The PSKs were "
+            "provisioned with SHA-256 as their associated "
+            "hash, so the binder is computed and must be "
+            "verified with SHA-256, and a PSK may only be "
+            "selected with a cipher suite using that hash. "
+            "An edge hardening template then narrows the "
+            "enabled suites to TLS_AES_256_GCM_SHA384 "
+            "alone, and the edge still selects the "
+            "terminals' PSK identities but verifies their "
+            "binders with the negotiated suite's SHA-384 "
+            "instead of the PSK's associated SHA-256, so "
+            "every binder check fails even though the "
+            "terminals hold the right secret and compute "
+            "the binder correctly. A failed binder is not "
+            "a soft miss the server can fall back from: "
+            "once a PSK is selected, an invalid binder "
+            "must abort the handshake, so partner "
+            "terminals get a fatal alert before any HTTP "
+            "request exists and have no certificate "
+            "credential to fall back to, while browsers "
+            "doing ordinary certificate authentication "
+            "over SHA-384, the certificate itself, DNS "
+            "and the origin all stay healthy and browser "
+            "synthetics stay green. This is not "
+            "tls-session-ticket-key-rotation-failure, "
+            "where resumption tickets cannot be decrypted "
+            "and clients fall back to full handshakes — "
+            "here there is no fallback and the handshake "
+            "aborts; it is not tls-early-data-replay, "
+            "where PSK resumption works too well — here "
+            "the PSK proof itself is rejected; and it is "
+            "not cert-expiry or "
+            "tls-ocsp-stapling-failure, where clients "
+            "reject the server's certificate — here the "
+            "server rejects the client's PSK proof. The "
+            "team must not disable binder verification or "
+            "accept any binder, which would let anyone "
+            "who learns a PSK identity impersonate a "
+            "terminal, nor tell partners to drop PSK "
+            "authentication or fall back to plaintext, "
+            "nor just rotate the PSK secret, since a new "
+            "secret provisioned with the same associated "
+            "hash fails the same way, nor add edge "
+            "capacity while every binder is checked with "
+            "the wrong hash; instead restore a SHA-256 "
+            "cipher suite on the PSK listener so the "
+            "terminals' PSKs can be selected with their "
+            "associated hash, or re-provision the PSKs "
+            "as imported PSKs bound to SHA-384 with both "
+            "hashes accepted through the overlap, verify "
+            "each binder with its PSK's associated hash "
+            "and never select a PSK whose hash no enabled "
+            "suite matches, and gate future suite changes "
+            "on a config check that every provisioned PSK "
+            "identity's associated hash still has an "
+            "enabled suite, plus an alert on binder "
+            "failures by identity and hash. The primary "
+            "acks in 3m, on time against the standard "
+            "policy's 5m window, then restores the "
+            "matching suite while the impact grows from "
+            "binder failures on partner terminals to "
+            "partner checkouts down while browser traffic "
+            "and synthetics stay green. The fix is only "
+            "real once a probe in every region proves "
+            "both halves — a partner terminal completes "
+            "a PSK handshake with its binder verified "
+            "under the associated hash and a checkout "
+            "completes through it, a browser certificate "
+            "handshake still works, and a terminal "
+            "offering a deliberately wrong binder or an "
+            "unknown PSK identity is still aborted rather "
+            "than waved through — the check takes 3m in "
+            "us-east, 8m in us-west and 12m in eu-west, "
+            "where the partner-terminal fleet is largest "
+            "and every terminal model has to be probed "
+            "before the region is declared fixed."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=27,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to complete a partner-terminal PSK
+        # handshake with the binder verified under the
+        # associated hash and a completed checkout, show a
+        # browser certificate handshake still works, and
+        # show a wrong binder or unknown identity is still
+        # aborted — 3m in us-east, 8m in us-west and 12m in
+        # eu-west, where every terminal model is probed.
+        # The total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If partner terminals abort during the "
+            "handshake while browsers stay green after a "
+            "cipher-suite change, compare each PSK "
+            "identity's associated hash with the enabled "
+            "suites — a binder verified with the suite's "
+            "hash instead of the PSK's hash fails for "
+            "every terminal holding the right secret.",
+            "Do not disable binder verification or "
+            "rotate the secret alone — restore a suite "
+            "matching the PSKs' associated hash, or "
+            "re-provision imported PSKs bound to the new "
+            "hash with an overlap, and never select a "
+            "PSK no enabled suite matches.",
+            "Prove both halves per region — a partner "
+            "terminal's PSK handshake and checkout "
+            "complete and a browser handshake still "
+            "works, and a wrong binder or unknown "
+            "identity is still aborted; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "The edge narrows to SHA-384 suites alone "
+            "and verifies partner terminals' PSK binders "
+            "with SHA-384 instead of their associated "
+            "SHA-256, so binder checks start failing",
+            "Every selected PSK with an invalid binder "
+            "must abort, so partner terminals get a "
+            "fatal alert before any HTTP request while "
+            "certificate-based browsers stay green",
+            "Partner checkouts are down across the "
+            "terminal fleet even though the certificate, "
+            "DNS, origin and browser synthetics are all "
+            "healthy",
+        ),
+    ),
 }
 
 
