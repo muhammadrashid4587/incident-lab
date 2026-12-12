@@ -7269,6 +7269,147 @@ SCENARIOS = {
             "healthy",
         ),
     ),
+    "tls-session-ticket-key-rotation-failure": Scenario(
+        name="tls-session-ticket-key-rotation-failure",
+        service="checkout-edge-tls",
+        title="Checkout's session ticket key rotation drops the old key fleet-wide before outstanding tickets expire and leaves eu-west encrypting with a different key, so session resumption collapses into a full-handshake storm that saturates edge CPU while fresh-connection synthetics stay green",
+        severity="critical",
+        description=(
+            "The scheduled rotation of checkout's TLS "
+            "session ticket encryption key (STEK) "
+            "publishes the new key to us-east and "
+            "us-west, but the eu-west config push "
+            "fails partway and leaves that fleet "
+            "encrypting tickets with a key no other "
+            "region holds, and the rotation job then "
+            "removes the old key everywhere instead "
+            "of keeping it for decryption until the "
+            "tickets it issued reach their lifetime. "
+            "Returning shoppers present tickets the "
+            "edge can no longer decrypt — every "
+            "pre-rotation ticket, plus any ticket "
+            "issued in one region and presented in "
+            "another — so resumption silently falls "
+            "back to a full TLS handshake with its "
+            "asymmetric cryptography on every "
+            "connection. The certificate, DNS and "
+            "origin are healthy and synthetics that "
+            "open fresh connections stay green, but "
+            "edge CPU saturates under the handshake "
+            "storm, handshake latency climbs, and "
+            "mobile clients on lossy networks start "
+            "timing out before checkout loads. This "
+            "is not tls-session-ticket-key-staleness, "
+            "where rotation silently never ran and "
+            "one long-lived key kept working — here "
+            "rotation ran, split the fleet across "
+            "keys and retired the old key early; it "
+            "is not cert-expiry or "
+            "tls-ocsp-stapling-failure, where clients "
+            "reject the certificate — here every "
+            "handshake that completes is valid, "
+            "there are just far too many full ones; "
+            "and it is not tls-early-data-replay, "
+            "where resumption works too well — here "
+            "resumption barely works at all. The "
+            "team must not disable session tickets "
+            "permanently and pay full handshakes "
+            "forever, nor pin the fleet back to the "
+            "old key alone and abandon rotation, "
+            "nor just add edge capacity while the "
+            "fleet disagrees on keys; instead "
+            "restore the old key as decrypt-only "
+            "alongside the new key on every node, "
+            "push one identical key set to eu-west "
+            "and confirm every region reports the "
+            "same key identifiers, keep the old key "
+            "until the longest ticket lifetime has "
+            "passed, and gate future rotations on "
+            "fleet-wide key-set agreement and a "
+            "resumption-rate alarm before the old "
+            "key is retired. The primary acks in "
+            "3m, on time against the standard "
+            "policy's 5m window, then restores the "
+            "shared key set while the impact grows "
+            "from resumption misses to a "
+            "full-handshake storm saturating edge "
+            "CPU to checkout timing out for "
+            "returning shoppers. The fix is only "
+            "real once a probe in every region "
+            "proves both halves — a ticket issued "
+            "in that region and a ticket issued in "
+            "another region both resume, a "
+            "pre-rotation ticket still resumes "
+            "during the overlap, the resumption "
+            "rate and handshake latency are back to "
+            "normal and a checkout completes, and a "
+            "forged or expired ticket is still "
+            "refused resumption and falls back "
+            "safely rather than being accepted — "
+            "the check takes 3m in us-east, 7m in "
+            "us-west and 12m in eu-west, where the "
+            "failed config push has to be replayed "
+            "and every node's key set confirmed."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to resume with a locally issued ticket,
+        # a cross-region ticket and a pre-rotation ticket,
+        # show the resumption rate and handshake latency back
+        # to normal with a completed checkout, and show a
+        # forged or expired ticket is still refused — 3m in
+        # us-east, 7m in us-west and 12m in eu-west, where the
+        # failed config push is replayed node by node. The
+        # total is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 3, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If fresh connections are green but "
+            "edge CPU and handshake latency spike "
+            "after a key rotation, check the "
+            "session resumption rate and compare "
+            "the ticket key identifiers every "
+            "region reports — a split key set "
+            "turns resumption into full "
+            "handshakes.",
+            "Do not disable session tickets or "
+            "pin the old key alone — restore the "
+            "old key as decrypt-only beside the "
+            "new one everywhere, push one "
+            "identical key set to eu-west, and "
+            "keep the overlap until outstanding "
+            "tickets expire.",
+            "Prove both halves per region — "
+            "local, cross-region and pre-rotation "
+            "tickets resume and checkout "
+            "completes, and a forged or expired "
+            "ticket is still refused resumption; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The ticket key rotation drops the "
+            "old key before outstanding tickets "
+            "expire and leaves eu-west on a "
+            "different key, so resumption misses "
+            "climb across the fleet",
+            "Returning shoppers fall back to "
+            "full TLS handshakes on every "
+            "connection and the handshake storm "
+            "saturates edge CPU while "
+            "fresh-connection synthetics stay "
+            "green",
+            "Handshake latency times out mobile "
+            "and returning shoppers before "
+            "checkout loads even though the "
+            "certificate, DNS and origin are all "
+            "healthy",
+        ),
+    ),
 }
 
 
