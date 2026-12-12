@@ -6759,6 +6759,138 @@ SCENARIOS = {
             "origin is healthy",
         ),
     ),
+    "dns-https-svcb-record-mismatch": Scenario(
+        name="dns-https-svcb-record-mismatch",
+        service="checkout-edge-dns",
+        title="Checkout's A and AAAA records point at the new edge, but its HTTPS (SVCB) record still advertises the drained pre-migration pool with alpn=h3 on port 8443 and stale address hints, so SVCB-aware clients are diverted to a dead endpoint while A-only clients and synthetics stay green",
+        severity="critical",
+        description=(
+            "An edge migration moves checkout to a new pool "
+            "and updates the A and AAAA records correctly: "
+            "the new edge serves HTTP/2 and HTTP/3 on port "
+            "443 and answers every direct check. The HTTPS "
+            "record (the SVCB ServiceMode record modern "
+            "clients query alongside A/AAAA) is generated "
+            "from a separate pre-migration template and is "
+            "never updated, so it still advertises the old, "
+            "now-drained pool as its targetName, alpn=\"h3\" "
+            "on port 8443, and ipv4hint/ipv6hint values for "
+            "the old addresses. Clients that honour the "
+            "HTTPS record — current browsers and the "
+            "checkout app — prefer those parameters and try "
+            "QUIC to the dead target on the wrong port, "
+            "stalling until timeout or failing before any "
+            "fallback to the correct A/AAAA answer happens "
+            "inside the checkout deadline. Older clients "
+            "that ignore SVCB, and synthetic checks that "
+            "only resolve A records, connect to the new "
+            "edge and stay green, so DNS dashboards insist "
+            "resolution is healthy while a growing, "
+            "client-dependent share of shoppers cannot "
+            "connect at all. This is not "
+            "dns-stale-record-migration, where the A record "
+            "itself points at a decommissioned origin — "
+            "here A/AAAA are current and only the HTTPS "
+            "record's parameters are stale; it is not "
+            "dns-over-https-resolver-fallback, where no "
+            "answer returns at all — here every answer "
+            "returns and one of them diverts the client; "
+            "it is not dns-cache-poisoning, where answers "
+            "come back wrong from a poisoned cache — here "
+            "the authoritative zone itself publishes the "
+            "mismatch; and it is not "
+            "tls-alpn-negotiation-mismatch, where client "
+            "and server disagree during the handshake — "
+            "here the advertised alpn and port send the "
+            "client to an endpoint that no longer exists, "
+            "so no handshake with the real edge ever "
+            "starts. The team must not re-push the already "
+            "correct A/AAAA records and declare DNS fixed, "
+            "nor tell shoppers to switch resolvers or "
+            "disable HTTP/3, nor delete the HTTPS record "
+            "permanently and give up the protocol and ECH "
+            "discovery it exists for; instead withdraw or "
+            "correct the record as the immediate mitigation "
+            "(a short TTL while it propagates), regenerate "
+            "it from the same source of truth as the A/AAAA "
+            "records and the edge listener config, validate "
+            "targetName, alpn, port and address hints "
+            "against the live endpoint before publishing, "
+            "and alert when the HTTPS record diverges from "
+            "what the edge actually serves. The primary "
+            "acks in 3m, on time against the standard "
+            "policy's 5m window, then corrects the record "
+            "while the impact grows from SVCB-aware clients "
+            "diverted to the drained pool to app and "
+            "browser checkouts stalling before fallback to "
+            "shoppers unable to pay while A-only synthetics "
+            "mask the outage. The fix is only real once a "
+            "probe in every region proves both halves — an "
+            "SVCB-aware client follows the corrected HTTPS "
+            "record, negotiates the advertised alpn on the "
+            "advertised port and target, and completes a "
+            "checkout, an A-only client still checks out "
+            "through the plain records, and a deliberately "
+            "mismatched record in staging is caught by the "
+            "pre-publish validator rather than published — "
+            "the check takes 5m in us-east, 8m in us-west "
+            "and 14m in eu-west, where resolvers hold the "
+            "old HTTPS record longest on its TTL before a "
+            "probe can prove the corrected parameters are "
+            "what clients actually receive."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to follow the corrected HTTPS record
+        # as an SVCB-aware client and check out over the
+        # advertised alpn, port and target, show an A-only
+        # client still checks out, and show a mismatched
+        # record is caught before publishing — 5m in
+        # us-east, 8m in us-west and 14m in eu-west, where
+        # resolvers hold the old record longest on its TTL.
+        # The total is 27m, 18m more than the 9m
+        # default-cost total.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 14,
+        },
+        hints=(
+            "If failures split by client capability while "
+            "A-only synthetics stay green, compare the "
+            "records: query the HTTPS (SVCB) record as "
+            "well as A/AAAA and check its targetName, alpn, "
+            "port and address hints against the endpoint "
+            "that actually serves checkout.",
+            "Do not re-push correct A/AAAA records or "
+            "delete the HTTPS record for good — withdraw "
+            "or correct it now, regenerate it from the "
+            "same source of truth as A/AAAA and the edge "
+            "listener, and validate its parameters against "
+            "the live endpoint before publishing.",
+            "Prove both halves per region — an SVCB-aware "
+            "client follows the corrected record and "
+            "checks out over the advertised alpn and port, "
+            "an A-only client still checks out, and a "
+            "mismatched record is caught in staging; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Checkout's HTTPS (SVCB) record advertises the "
+            "drained pre-migration pool with alpn=h3 on "
+            "port 8443 and stale address hints while A/AAAA "
+            "point at the healthy new edge",
+            "SVCB-aware browsers and the checkout app are "
+            "diverted to the dead target and stall or fail "
+            "before fallback, while A-only clients and "
+            "synthetics stay green",
+            "Shoppers on modern clients cannot pay even "
+            "though DNS resolves, the certificate is valid "
+            "and the new edge is healthy",
+        ),
+    ),
 }
 
 
