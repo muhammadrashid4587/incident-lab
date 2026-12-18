@@ -9854,6 +9854,146 @@ SCENARIOS = {
         ),
     ),
 
+    "kubernetes-topology-spread-skew": Scenario(
+        name="kubernetes-topology-spread-skew",
+        service="checkout-platform",
+        title=(
+            "A tainted, drained availability zone still counts "
+            "as an empty topology domain, so checkout's "
+            "maxSkew 1 DoNotSchedule spread constraint leaves "
+            "replacement pods Pending while the surviving zones "
+            "have spare capacity"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs twelve replicas on Kubernetes, spread "
+            "four to an availability zone by a "
+            "topologySpreadConstraints entry with maxSkew 1, "
+            "topologyKey topology.kubernetes.io/zone and "
+            "whenUnsatisfiable DoNotSchedule, so no zone may "
+            "hold more than one pod more than the emptiest "
+            "eligible zone. A node-pool upgrade then cordons and "
+            "taints every node in one zone and drains it: the "
+            "four checkout pods there are evicted cleanly and "
+            "the deployment creates replacements, leaving a "
+            "4/4/0 distribution. The surviving zones have spare "
+            "capacity, but the replacements stay Pending. The "
+            "constraint never sets nodeTaintsPolicy, which "
+            "defaults to Ignore, so the scheduler still counts "
+            "the tainted zone's nodes as an eligible topology "
+            "domain when it calculates skew - an eligible domain "
+            "holding zero matching pods, which makes the global "
+            "minimum zero. Placing a replacement in either "
+            "surviving zone would take that zone to five against "
+            "a minimum of zero, a skew of five, far past "
+            "maxSkew 1, so DoNotSchedule refuses every placement "
+            "even though the only domain that could satisfy the "
+            "constraint is the one no pod may land in. Checkout "
+            "runs at eight of twelve replicas, the survivors "
+            "saturate, and shoppers time out, while the "
+            "deployment, the HPA and the scheduler all report "
+            "doing exactly what they were told and the pending "
+            "pods' FailedScheduling events blame the spread "
+            "constraint. This is not kubernetes-pdb-stuck-drain, "
+            "where a PodDisruptionBudget blocks the evictions "
+            "and the pods never leave - here the drain succeeds "
+            "and it is the replacements that cannot land; it is "
+            "not kubernetes-control-plane-outage, where the API "
+            "servers and scheduler are down - here the scheduler "
+            "is healthy and faithfully enforcing the constraint "
+            "as written; and it is not kubernetes-hpa-flapping "
+            "or kubernetes-vpa-hpa-conflict, where the desired "
+            "replica count itself is wrong - here twelve is the "
+            "right number and the pods exist, they just cannot "
+            "be placed. The team must not delete the spread "
+            "constraint permanently and lose zone resilience, "
+            "nor raise replicas or maxSkew sky-high and pile "
+            "every pod into one zone, nor untaint the "
+            "half-upgraded nodes or add a toleration so checkout "
+            "lands back on nodes being drained, nor force-delete "
+            "the pending pods to watch identical ones pend "
+            "again; instead set nodeTaintsPolicy to Honor on the "
+            "constraint, so domains whose nodes carry a taint "
+            "the pod does not tolerate are excluded from the "
+            "skew calculation and the empty drained zone stops "
+            "pinning the global minimum at zero, keep maxSkew 1 "
+            "and DoNotSchedule for the zones that can actually "
+            "run pods, preflight future drains against the "
+            "constraint, and alert on pending-pod age, "
+            "FailedScheduling events naming topology spread, "
+            "and per-zone replica counts. The primary acks in "
+            "4m, on time against the standard policy's 5m "
+            "window, then fixes the constraint while the impact "
+            "grows from a drained zone still counted as an empty "
+            "domain to replacements Pending beside spare "
+            "capacity to checkout timing out at eight of twelve "
+            "replicas. The fix is only real once a probe in "
+            "every region proves both halves - with one zone "
+            "tainted and drained, replacements schedule into "
+            "the surviving zones and checkout completes at full "
+            "replica count, while with all three zones "
+            "schedulable the replicas return to an even 4/4/4 "
+            "within maxSkew 1 and a placement that would break "
+            "the skew against an untainted zone is still "
+            "refused."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - replacements
+        # scheduling into the surviving zones while one zone
+        # is tainted and drained, with checkout completing at
+        # full replica count, and an even 4/4/4 spread with
+        # skew-breaking placements still refused once every
+        # zone is schedulable - 5m in us-east, 9m in us-west
+        # and 12m in eu-west, where the fleet is largest and
+        # each cluster's spread constraint is re-proved zone
+        # by zone. The total is 26m, 17m more than the 9m
+        # default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 12,
+        },
+        hints=(
+            "If replacement pods stay Pending beside spare "
+            "capacity after a zone drain, read the "
+            "FailedScheduling event before adding nodes: with "
+            "maxSkew 1 and DoNotSchedule, a drained zone that "
+            "still counts as an eligible domain holds zero pods "
+            "and pins the global minimum at zero, so any "
+            "placement in a surviving zone breaks the skew.",
+            "Do not delete the spread constraint, raise "
+            "replicas, or untaint half-upgraded nodes; set "
+            "nodeTaintsPolicy to Honor so tainted domains the "
+            "pod does not tolerate leave the skew calculation, "
+            "and keep maxSkew 1 DoNotSchedule for zones that "
+            "can actually run pods.",
+            "Prove both halves per region - with one zone "
+            "tainted and drained, replacements schedule into "
+            "the surviving zones and checkout completes at full "
+            "replica count, while with all zones schedulable "
+            "replicas return to 4/4/4 and a skew-breaking "
+            "placement is still refused; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A node-pool upgrade cordons, taints and drains one "
+            "availability zone, and checkout's maxSkew 1 "
+            "DoNotSchedule zone spread constraint has no "
+            "nodeTaintsPolicy, so it defaults to Ignore",
+            "The drained zone still counts as an eligible "
+            "topology domain holding zero pods, pinning the "
+            "global minimum at zero, so every replacement pod "
+            "would break maxSkew in a surviving zone and stays "
+            "Pending beside spare capacity",
+            "Checkout runs at eight of twelve replicas, the "
+            "surviving pods saturate and shoppers time out "
+            "while the deployment, HPA and scheduler all report "
+            "doing exactly what they were told",
+        ),
+    ),
+
 }
 
 
