@@ -11466,6 +11466,173 @@ SCENARIOS = {
             "placement rather than traffic",
         ),
     ),
+    "quic-version-negotiation-grease": Scenario(
+        name="quic-version-negotiation-grease",
+        service="checkout-edge",
+        title=(
+            "A mobile checkout SDK treats the reserved QUIC "
+            "grease version in a Version Negotiation packet as "
+            "the newest real version and retries it forever, so "
+            "shoppers sent to v1-only edge nodes never finish "
+            "the handshake while browsers downgrade to v1 and "
+            "stay green"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge is partway through a QUIC v2 "
+            "rollout: some nodes speak QUIC v2 (version "
+            "0x6b3343cf, RFC 9369) as well as v1 (0x00000001), "
+            "the rest still speak v1 only, but the fleet-wide "
+            "Alt-Svc and DNS HTTPS records already advertise "
+            "HTTP/3 everywhere and a new mobile checkout SDK "
+            "tries v2 first. That is supposed to be safe. When "
+            "a v2 Initial reaches a v1-only node, the node "
+            "answers with a Version Negotiation packet - long "
+            "header, version field zero - listing the versions "
+            "it does support, and, deliberately, a reserved "
+            "grease version such as 0xfafafafa from the "
+            "0x?a?a?a?a pattern RFC 9000 reserves so version "
+            "negotiation is exercised in the wild and never "
+            "ossifies. A reserved version is not a real "
+            "version and will never be assigned; a client is "
+            "meant to ignore it, intersect the list with the "
+            "versions it actually speaks, and restart once "
+            "with v1. The new SDK instead sorts the advertised "
+            "list numerically, treats the largest value as the "
+            "newest version, and picks 0xfafafafa over "
+            "0x00000001. It sends a fresh Initial carrying the "
+            "reserved version, the node quite correctly answers "
+            "Version Negotiation again with the same list, the "
+            "SDK picks the grease again, and the two loop. "
+            "Every Version Negotiation packet counts as "
+            "progress in the SDK, so its connection timer and "
+            "its fallback to TCP and HTTP/2 keep resetting: "
+            "checkout spins, no TLS handshake completes, no "
+            "HTTP request is ever sent, and the edge sees no "
+            "5xx to alert on - only a rising rate of Initial "
+            "and Version Negotiation packets from the same "
+            "clients, alternating v2 and reserved version "
+            "fields in the long header, with no Handshake or "
+            "1-RTT packets behind them. The blast radius "
+            "follows the rollout, not the traffic: shoppers "
+            "whose connections land on upgraded nodes negotiate "
+            "v2 and check out, browsers and the old SDK "
+            "intersect the list properly, ignore the grease "
+            "and downgrade to v1, and synthetics pinned to v1 "
+            "or running a browser stay green, so the failure "
+            "looks like an app-version complaint from some "
+            "regions rather than an edge outage, and shopper "
+            "retries multiply the packet loop. This is not "
+            "http3-quic-connection-migration-failure, where an "
+            "established connection breaks when the client's "
+            "address changes - here no connection is ever "
+            "established and the address never changes; it is "
+            "not http3-datagram-mtu-blackhole, where large "
+            "packets vanish on a healthy connection - here "
+            "every packet arrives and is answered, the answer "
+            "is just misread; and it is not "
+            "tls-alpn-negotiation-mismatch, where the TLS "
+            "handshake runs and disagrees on the application "
+            "protocol - here negotiation fails one layer "
+            "below, at the QUIC version, before TLS starts. "
+            "The team must not strip the reserved version from "
+            "Version Negotiation packets, which defeats the "
+            "anti-ossification grease and hides exactly this "
+            "client bug until a real future version trips it, "
+            "nor disable HTTP/3 or v2 for everyone, nor pin "
+            "the SDK to v1 forever, nor block reserved-version "
+            "Initials at the edge as a scan, nor raise "
+            "timeouts and retries into the loop; instead fix "
+            "the SDK to intersect the advertised list with the "
+            "versions it speaks in its own preference order - "
+            "v2, then v1 - explicitly ignoring the reserved "
+            "0x?a?a?a?a pattern and any other unknown version, "
+            "validate that a Version Negotiation packet "
+            "answers its own Initial (the destination "
+            "connection ID echoes the source connection ID it "
+            "sent) before acting on it, allow at most one "
+            "version-negotiation restart per connection "
+            "attempt, stop resetting the fallback timer on "
+            "Version Negotiation so a list with no mutual "
+            "version fails QUIC fast and falls back to TCP "
+            "and HTTP/2, advertise v2 only where the fleet "
+            "behind the record speaks it until the rollout "
+            "finishes, and alert on Version Negotiation "
+            "packets per connection attempt and on Initials "
+            "carrying reserved versions. The primary acks in "
+            "3m, on time against the standard policy's 5m "
+            "window, then ships the corrected version picker "
+            "while the impact grows from a fleet-wide v2 "
+            "advertisement ahead of the nodes, to the SDK "
+            "looping on the grease version against v1-only "
+            "nodes, to retries multiplying the loop behind "
+            "green synthetics and no HTTP errors. The fix is "
+            "only real once a probe in every region proves "
+            "both halves - against a v1-only endpoint whose "
+            "Version Negotiation lists v1 and a reserved "
+            "version, the SDK restarts exactly once with v1 "
+            "and checkout completes, while a v2 endpoint still "
+            "negotiates v2, an endpoint offering only reserved "
+            "or unknown versions makes the SDK abandon QUIC "
+            "promptly and check out over HTTP/2 instead of "
+            "looping, and a spoofed Version Negotiation "
+            "packet with the wrong connection ID is ignored."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=22,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - one restart to
+        # v1 past the grease version against a v1-only
+        # endpoint, and v2 still negotiated where offered,
+        # with a grease-only list falling back to HTTP/2 -
+        # 4m in us-east, 7m in us-west and 12m in eu-west,
+        # where the most edge nodes are still v1-only and
+        # the most SDK builds have to be checked.
+        # The total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If one app version hangs before any HTTP request "
+            "while browsers check out, look at the QUIC long "
+            "header: alternating v2 and reserved 0x?a?a?a?a "
+            "Initials answered by Version Negotiation, with no "
+            "Handshake packets, is a client picking the grease "
+            "version, not an edge outage.",
+            "Do not strip the grease or disable HTTP/3; fix "
+            "the client to intersect the advertised versions "
+            "with the ones it speaks, ignore reserved and "
+            "unknown versions, allow one negotiation restart, "
+            "and fall back to HTTP/2 when nothing mutual is "
+            "offered.",
+            "Prove both halves per region - a v1-only "
+            "endpoint listing v1 plus grease gets exactly one "
+            "v1 restart and checkout completes, while v2 is "
+            "still negotiated where offered and a grease-only "
+            "list falls back to HTTP/2; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "HTTP/3 is advertised fleet-wide and the new "
+            "mobile SDK tries QUIC v2 first, while part of "
+            "the edge fleet still speaks v1 only and answers "
+            "v2 Initials with Version Negotiation listing v1 "
+            "plus a reserved grease version",
+            "The SDK sorts the advertised versions "
+            "numerically, picks the reserved 0xfafafafa as "
+            "the newest, retries it, and loops on Version "
+            "Negotiation with its fallback timer resetting, "
+            "so checkout spins with no handshake and no HTTP "
+            "request",
+            "Shopper retries multiply the Initial and "
+            "Version Negotiation loop against v1-only nodes "
+            "while upgraded nodes, browsers and v1-pinned "
+            "synthetics stay green and the edge records no "
+            "HTTP errors",
+        ),
+    ),
 }
 
 
