@@ -9570,6 +9570,143 @@ SCENARIOS = {
         ),
     ),
 
+    "kubernetes-vpa-hpa-conflict": Scenario(
+        name="kubernetes-vpa-hpa-conflict",
+        service="checkout-platform",
+        title=(
+            "A VerticalPodAutoscaler in Auto mode keeps shrinking "
+            "checkout's CPU requests while the HPA scales on CPU "
+            "utilization against those same requests, so flat "
+            "traffic drives eviction churn and a runaway replica "
+            "count"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs on Kubernetes with two autoscalers "
+            "pointed at the same resource. The "
+            "HorizontalPodAutoscaler targets 60% average CPU "
+            "utilization, and utilization is measured CPU divided "
+            "by CPU requests, so the request is the denominator "
+            "of every scaling decision it makes. A cost rollout "
+            "then enables a VerticalPodAutoscaler in Auto mode "
+            "for both CPU and memory: the VPA recommender watches "
+            "historical usage, and its updater evicts pods so "
+            "they restart with the recommended requests applied. "
+            "After a quiet period the recommender decides "
+            "checkout's 500m CPU request is oversized for the "
+            "roughly 180m each pod actually uses and lowers it "
+            "toward 200m; absolute usage never changed, but the "
+            "same 180m is now 90% of request instead of 36%, so "
+            "the HPA reads a fleet far over its 60% target and "
+            "scales checkout out hard. The new pods dilute usage "
+            "per pod, the recommender sees still less CPU per "
+            "pod and lowers requests again, the updater evicts "
+            "pods to apply the smaller requests, utilization "
+            "snaps back over target, and the HPA adds yet more "
+            "replicas - two controllers each faithfully "
+            "correcting the other's output, with shopper traffic "
+            "flat the whole time. Pods churn through VPA "
+            "evictions with cold caches and draining connections, "
+            "the replica count climbs toward maxReplicas and "
+            "node capacity, scheduling and image pulls saturate, "
+            "and checkouts time out in the churn, while every "
+            "individual pod is healthy, no deploy is rolling, "
+            "and both autoscalers' events read as them doing "
+            "their jobs. This is not kubernetes-hpa-flapping, "
+            "where the HPA's stabilization damping was removed "
+            "and the count saws around a sane mean - here the "
+            "damping is intact and the denominator itself keeps "
+            "moving; it is not runaway-autoscaler, where a hot "
+            "loop makes every new pod burn real CPU - here "
+            "absolute CPU use is flat and only the request it is "
+            "divided by shrinks; and it is not "
+            "kubernetes-control-plane-outage, where scaling is "
+            "frozen - here the control plane executes both "
+            "controllers' decisions promptly. The team must not "
+            "delete the HPA and pin replicas by hand, nor raise "
+            "maxReplicas or add nodes for the inflated count to "
+            "fill, nor raise the CPU target to mask a denominator "
+            "that keeps shrinking, nor delete the VPA outright "
+            "and lose its memory right-sizing; instead give each "
+            "resource one owner - the HPA owns replica count on "
+            "CPU, so take CPU out of the VPA's controlled "
+            "resources and leave it memory-only (or "
+            "recommendation-only), restore a sane fixed CPU "
+            "request in the deployment template so the HPA's "
+            "denominator holds still, keep a PodDisruptionBudget "
+            "bounding memory-resize evictions, and alert on CPU "
+            "request changes, VPA evictions, and utilization "
+            "diverging from absolute usage. The primary acks in "
+            "4m, on time against the standard policy's 5m window, "
+            "then separates the controllers while the impact "
+            "grows from a VPA shrinking the HPA's denominator to "
+            "eviction churn and a climbing replica count to "
+            "checkouts timing out at maxReplicas while traffic "
+            "itself is flat. The fix is only real once a probe "
+            "in every region proves both halves - under flat "
+            "load CPU requests stay put, no pod is evicted for a "
+            "CPU resize and the replica count settles, while a "
+            "sustained genuine surge still scales checkout up "
+            "through the HPA and the VPA's memory recommendation "
+            "still updates without touching CPU requests."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=26,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - flat load with
+        # CPU requests unmoved, no CPU-resize evictions and a
+        # settled replica count, and a genuine surge still
+        # scaling up through the HPA while the VPA's memory
+        # recommendation updates without touching CPU - 5m in
+        # us-east, 9m in us-west and 13m in eu-west, where the
+        # fleet is largest and each cluster's two controllers
+        # are re-proved. The total is 27m, 18m more than the
+        # 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "If the replica count climbs while shopper traffic "
+            "and absolute CPU use are flat, check whether "
+            "something is moving the denominator: a VPA in Auto "
+            "mode shrinking CPU requests raises utilization "
+            "against the HPA's target without any pod using "
+            "more CPU, and each scale-out dilutes per-pod usage "
+            "so the recommender shrinks requests again.",
+            "Do not delete the HPA, raise maxReplicas or raise "
+            "the CPU target to mask it; give each resource one "
+            "owner - take CPU out of the VPA's controlled "
+            "resources, leave it memory-only or "
+            "recommendation-only, and restore a fixed CPU "
+            "request so the HPA's denominator holds still.",
+            "Prove both halves per region - flat load leaves "
+            "CPU requests unmoved with no CPU-resize evictions "
+            "and a settled replica count, a genuine surge "
+            "still scales up through the HPA, and the VPA's "
+            "memory recommendation still updates; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "A cost rollout enables a VerticalPodAutoscaler in "
+            "Auto mode for CPU and memory on checkout, whose HPA "
+            "already scales on CPU utilization measured against "
+            "CPU requests",
+            "The VPA lowers CPU requests after a quiet period, "
+            "the same absolute usage now reads far over the "
+            "HPA's target, the HPA scales out, per-pod usage "
+            "dilutes and the recommender lowers requests again, "
+            "evicting pods to apply them",
+            "The replica count climbs toward maxReplicas "
+            "through constant VPA eviction churn, scheduling "
+            "and image pulls saturate, and checkouts time out "
+            "while traffic and absolute CPU use stay flat and "
+            "every pod is healthy",
+        ),
+    ),
+
 }
 
 
