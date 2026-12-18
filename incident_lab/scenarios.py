@@ -11163,6 +11163,144 @@ SCENARIOS = {
             "CPUs while every dashboard but cpuset stays green",
         ),
     ),
+    "http3-datagram-mtu-blackhole": Scenario(
+        name="http3-datagram-mtu-blackhole",
+        service="checkout-edge",
+        title=(
+            "An HTTP/3 rollout packs checkout updates into "
+            "near-1500-byte datagrams and skips path-MTU probing, so "
+            "shoppers behind tunnels with a smaller MTU and filtered "
+            "ICMP lose every large datagram silently while handshakes "
+            "and small streams stay green"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge sends latency-sensitive order-state "
+            "updates - inventory-hold countdowns, fraud-check progress "
+            "and the final bank-challenge state - as HTTP Datagrams "
+            "(RFC 9297) over QUIC DATAGRAM frames (RFC 9221), because "
+            "each update supersedes the last and a lost one should not "
+            "head-of-line block the next. A rollout batches several "
+            "updates plus a signed context blob into one roughly "
+            "1,380-byte datagram payload, making a QUIC packet of about "
+            "1,452 bytes, pins the maximum UDP payload from the edge "
+            "hosts' 1,500-byte Ethernet MTU, and leaves "
+            "packetization-layer path-MTU discovery (DPLPMTUD, RFC "
+            "8899) off, reasoning that ICMP Packet Too Big will report "
+            "any smaller path. That reasoning fails for a large slice "
+            "of shoppers: corporate VPNs, carrier tunnels, PPPoE and "
+            "IPv6 transition paths commonly carry an MTU of 1,280 to "
+            "1,400 bytes, and their firewalls filter the ICMP Packet "
+            "Too Big / Fragmentation Needed messages that would name "
+            "it. A router on such a path silently drops every oversized "
+            "packet - the classic PMTU blackhole - and nothing tells "
+            "the edge. QUIC does not IP-fragment its way out, and "
+            "DATAGRAM frames are unreliable by design: the frame is "
+            "never retransmitted, no stream errors, and the connection "
+            "itself stays healthy because ACKs, PINGs and small stream "
+            "packets all fit. The handshake even succeeds, since "
+            "Initial packets are padded to 1,200 bytes, under the "
+            "1,280-byte IPv6 minimum MTU, and small checkout POSTs on "
+            "streams go through, so the order is placed but its "
+            "confirmation updates never arrive: the page spins on a "
+            "stale hold countdown until the fallback poll fires half a "
+            "minute later, by which time holds have expired and "
+            "shoppers retry - with retries batched to the same 1,452 "
+            "bytes and dropped the same way. Synthetics run from "
+            "datacenters on 1,500- or 9,000-byte paths and stay green, "
+            "aggregate loss looks unremarkable, and only loss bucketed "
+            "by packet size tells the story: packets up to about 1,200 "
+            "bytes are acknowledged, packets over the path MTU are lost "
+            "one hundred percent of the time, and the affected shoppers "
+            "cluster on VPN and carrier networks rather than on any "
+            "edge node. This is not "
+            "http3-quic-connection-migration-failure, where a client's "
+            "address changes mid-connection and packets land on a node "
+            "without its state - here the address never changes and "
+            "small packets on the same connection flow fine; it is not "
+            "http3-qpack-blocked-streams, where header blocks arrive "
+            "but cannot be decoded until encoder inserts land - here "
+            "the bytes never arrive at all; and it is not "
+            "http2-flow-control-window-stall, where a sender waits for "
+            "DATA credit - here the sender has credit and congestion "
+            "window to spare and the path discards what it sends. The "
+            "team must not raise socket buffers or the congestion "
+            "window, which only sends more oversized packets into the "
+            "blackhole, nor disable HTTP/3 or datagrams for everyone, "
+            "nor tell shoppers to drop their VPN, nor shrink the batch "
+            "to 1,400 bytes and call it safe when 1,280-byte paths "
+            "still blackhole it, nor rely on ICMP alone; instead cap "
+            "the whole UDP packet at 1,200 bytes - splitting the batch "
+            "across datagrams - until DPLPMTUD probes prove the path "
+            "carries more, treat the peer's max_datagram_frame_size as "
+            "a receiver limit rather than a path guarantee, put the "
+            "must-deliver final state on a reliable stream or keep the "
+            "poll fallback fast, and alert on acknowledged-versus-lost "
+            "packets bucketed by size and on datagram delivery ratio by "
+            "network type. The primary acks in 3m, on time against the "
+            "standard policy's 5m window, then caps packet size and "
+            "enables DPLPMTUD while the impact grows from a rollout "
+            "assuming a 1,500-byte path, to large datagrams blackholed "
+            "on tunnel paths, to retries and expired holds piling up "
+            "behind a healthy-looking connection. The fix is only real "
+            "once a probe in every region proves both halves - through "
+            "a 1,280-byte-MTU tunnel with ICMP Packet Too Big blocked, "
+            "checkout updates arrive and the order confirms without the "
+            "fallback poll, while on a clean 1,500-byte path DPLPMTUD "
+            "still proves the larger size and full-size datagrams flow, "
+            "so the efficiency the batching exists for still holds and "
+            "an oversized synthetic datagram is split rather than "
+            "silently sent into a blackhole."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout updates
+        # arriving through a 1,280-byte-MTU tunnel with ICMP
+        # Packet Too Big blocked, and a clean 1,500-byte path
+        # still earning full-size datagrams through DPLPMTUD -
+        # 4m in us-east, 8m in us-west and 13m in eu-west,
+        # where the most carrier and VPN tunnel profiles have
+        # to be reproduced.
+        # The total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If HTTP/3 connections and small requests are healthy but "
+            "large datagram updates vanish for VPN and carrier "
+            "shoppers, bucket packet loss by size: loss that is zero "
+            "near 1,200 bytes and total above the path MTU, with ICMP "
+            "Packet Too Big filtered, is a PMTU blackhole, not "
+            "congestion.",
+            "Do not raise buffers or the congestion window, and do not "
+            "shrink only to 1,400 bytes; cap the whole UDP packet at "
+            "1,200 bytes, split the batch, and let DPLPMTUD probes "
+            "prove a larger path MTU before sending full-size datagrams "
+            "again.",
+            "Prove both halves per region - updates arrive and checkout "
+            "confirms through a 1,280-byte tunnel with ICMP blocked, "
+            "while a clean 1,500-byte path still earns full-size "
+            "datagrams through DPLPMTUD; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An HTTP/3 rollout batches checkout updates into roughly "
+            "1,452-byte QUIC packets from the edge's 1,500-byte "
+            "Ethernet MTU and leaves DPLPMTUD off, trusting ICMP Packet "
+            "Too Big to report smaller paths",
+            "Shoppers behind VPN, carrier and PPPoE paths with a "
+            "1,280-to-1,400-byte MTU and filtered ICMP lose every large "
+            "datagram silently, while 1,200-byte handshakes, ACKs and "
+            "small stream POSTs keep the connection looking healthy",
+            "Confirmation updates never arrive, inventory holds expire "
+            "behind the fallback poll, and retries batched to the same "
+            "size are blackholed the same way while datacenter "
+            "synthetics on large-MTU paths stay green",
+        ),
+    ),
 }
 
 
