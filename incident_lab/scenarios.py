@@ -11952,6 +11952,136 @@ SCENARIOS = {
             "first-time shoppers are locked out",
         ),
     ),
+    "kubernetes-image-pull-secret-rotation": Scenario(
+        name="kubernetes-image-pull-secret-rotation",
+        service="checkout-platform",
+        title=(
+            "A registry credential rotation revokes the old image-pull "
+            "token and writes the new secret into the platform namespace, "
+            "but imagePullSecrets are namespace-scoped, so checkout's own "
+            "copy still holds the revoked token and replacement pods fail "
+            "with ImagePullBackOff while running pods and cached nodes stay "
+            "healthy"
+        ),
+        severity="critical",
+        description=(
+            "The platform team rotates the robot account token checkout "
+            "uses to pull its private image from the container registry, on "
+            "schedule and for the right reason: the old token is a year "
+            "old. The rotation job creates a fresh token, writes it as a "
+            "kubernetes.io/dockerconfigjson Secret named registry-pull, "
+            "verifies a pull succeeds, and then revokes the old token at "
+            "the registry - but it writes the Secret into the platform "
+            "namespace, where the job itself runs, and imagePullSecrets are "
+            "namespace-scoped: a Secret only exists in one namespace, and "
+            "the kubelet can only use pull secrets from the pod's own "
+            "namespace. Checkout runs in the checkout namespace, whose "
+            "service account references its own registry-pull Secret - a "
+            "separate object with the same name, still holding the revoked "
+            "token. Nothing breaks at first, because running pods never "
+            "re-pull their image and the secret's contents are only read at "
+            "pull time, so the twelve existing replicas keep serving and "
+            "the rotation dashboard goes green. The bill arrives with the "
+            "next rolling deploy, HPA scale-out or node drain: replacement "
+            "pods scheduled onto nodes that already have the image cached "
+            "start fine under imagePullPolicy IfNotPresent, which masks the "
+            "fault as flaky capacity, while pods landing on fresh or "
+            "drained nodes must pull, present the revoked token, get 401 "
+            "Unauthorized from a perfectly healthy registry and sit in "
+            "ErrImagePull, then ImagePullBackOff with exponentially growing "
+            "retry delays, so desired-versus-available replicas diverge and "
+            "checkout queues on shrinking capacity. The registry is up, the "
+            "image digest exists, DNS and nodes are fine, namespaces the "
+            "job did update pull normally, and kubectl describe names the "
+            "real cause - failed to pull image, unauthorized - for anyone "
+            "who reads the pod events instead of the rotation job's success "
+            "log. This is not container-registry-outage, where the registry "
+            "itself is down and every namespace fails to pull; it is not "
+            "vault-outage, where services cannot fetch secrets at runtime - "
+            "here the Secret object is present and readable, it just holds "
+            "a dead credential; and it is not "
+            "kubernetes-service-account-token-audience-mismatch, where a "
+            "projected token is rejected by the payments service - here the "
+            "service account is fine and it is the registry rejecting the "
+            "pull credential the service account points at. The team must "
+            "not make the registry repository public to get pulls working, "
+            "nor bake the new token into the image, the manifests or git, "
+            "nor un-revoke the old token and leave a year-old credential "
+            "alive indefinitely, nor pin pods to nodes with the image "
+            "cached and set imagePullPolicy to Never, nor hand-copy the "
+            "Secret into checkout once and call the rotation fixed; instead "
+            "distribute the pull secret to every namespace and cluster that "
+            "runs the image - external-secrets, sealed secrets or GitOps, "
+            "not a job writing into its own namespace - rotate with "
+            "overlap, creating the new credential, distributing it "
+            "everywhere and proving a pull from a node with no cached image "
+            "in each namespace before revoking the old one, keep the "
+            "reference on the service account's imagePullSecrets so every "
+            "pod inherits it, and alert on ErrImagePull and "
+            "ImagePullBackOff events and on pull secrets whose age passes "
+            "the rotation interval, not just on the rotation job "
+            "succeeding. The primary acks in 4m, on time against the "
+            "standard policy's 5m window, then ships the corrected "
+            "distribution while the impact grows from the rotation landing "
+            "silently on running pods, to replacement pods failing to pull "
+            "on uncached nodes, to capacity draining behind a green "
+            "rotation dashboard. The fix is only real once a probe in every "
+            "region proves both halves - a fresh checkout pod on a node "
+            "without the image cached pulls with the rotated secret, goes "
+            "Ready and completes checkout, while a pod presenting the "
+            "revoked token, or in a namespace with no pull secret, is still "
+            "refused with 401 and the private image stays private."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a fresh pod on
+        # a node without the image cached pulls with the
+        # rotated secret and completes checkout, and the
+        # revoked token (or a namespace with no pull
+        # secret) is still refused 401 - 5m in us-east, 9m
+        # in us-west and 13m in eu-west, where the most
+        # namespaces and clusters must be checked. The
+        # total is 27m, 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "If replacement pods sit in ImagePullBackOff with 401 "
+            "Unauthorized while running pods serve and the registry is "
+            "healthy, check which namespace the rotation job wrote the new "
+            "pull secret into: imagePullSecrets are namespace-scoped, so "
+            "checkout's own copy can still hold the revoked token.",
+            "Do not make the repository public, bake the token into the "
+            "image or manifests, or un-revoke the old credential; "
+            "distribute the secret to every namespace and cluster that "
+            "pulls the image, rotate with overlap, and revoke the old token "
+            "only after a pull from an uncached node succeeds everywhere.",
+            "Prove both halves per region - a fresh pod on a node without "
+            "the image cached pulls with the rotated secret and completes "
+            "checkout, while the revoked token and a namespace with no pull "
+            "secret are still refused 401; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The registry robot token is rotated and the old token revoked, "
+            "but the new dockerconfigjson Secret lands in the platform "
+            "namespace while checkout's namespace-scoped copy still holds "
+            "the revoked token, and running pods never re-pull, so nothing "
+            "looks wrong",
+            "A rollout, scale-out or node drain asks for replacement pods; "
+            "those landing on nodes with the image cached start under "
+            "IfNotPresent, while those on fresh nodes present the revoked "
+            "token, get 401 Unauthorized and sit in ErrImagePull, then "
+            "ImagePullBackOff",
+            "Old pods terminate on schedule, uncached replacement pods "
+            "never become Ready, desired-versus-available replicas diverge, "
+            "and checkout queues and times out on shrinking capacity behind "
+            "a green rotation dashboard",
+        ),
+    ),
 }
 
 
