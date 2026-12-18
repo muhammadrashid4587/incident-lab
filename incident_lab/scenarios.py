@@ -12082,6 +12082,140 @@ SCENARIOS = {
             "a green rotation dashboard",
         ),
     ),
+    "http3-extended-connect-websocket-failure": Scenario(
+        name="http3-extended-connect-websocket-failure",
+        service="checkout-edge",
+        title=(
+            "The edge advertises HTTP/3 Extended CONNECT for WebSockets "
+            "but strips the :protocol pseudo-header when proxying to the "
+            "origin, so every WebSocket handshake over HTTP/3 fails as an "
+            "ordinary CONNECT tunnel while HTTP/1.1 Upgrade, ordinary "
+            "HTTP/3 requests and established sockets stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's live order-status feed runs over WebSockets, and "
+            "the edge rollout that enables WebSockets over HTTP/3 looks "
+            "correct from the client side: the edge sends "
+            "SETTINGS_ENABLE_CONNECT_PROTOCOL=1 in its HTTP/3 SETTINGS "
+            "frame, Alt-Svc advertises h3, and browsers that support "
+            "Extended CONNECT (RFC 9220) open the socket the modern way - "
+            "a CONNECT request carrying :protocol=websocket alongside "
+            ":method, :scheme, :authority and :path, expecting a 2xx "
+            "response to turn that stream into the WebSocket. But the "
+            "edge's upstream translation, written before Extended CONNECT "
+            "existed, copies only the four classic pseudo-headers into "
+            "the HTTP/2 request it sends the origin and silently drops "
+            ":protocol, because its allowlist has never heard of it. The "
+            "origin therefore receives a plain CONNECT to an authority - "
+            "a request to open a tunnel, which it does not offer - and "
+            "answers 501 Not Implemented, so no handshake ever completes "
+            "and no Sec-WebSocket-Accept is ever computed. Ordinary "
+            "HTTP/3 checkout requests are untouched, because GETs never "
+            "carry :protocol; WebSockets over HTTP/1.1 Upgrade and over "
+            "HTTP/2 Extended CONNECT still work, because those paths "
+            "never pass through the stripping translation; sockets "
+            "established before the rollout stay up; and the synthetic "
+            "checks stay green, because they fetch the checkout page "
+            "over HTTP/3 and open their probe socket over HTTP/1.1. The "
+            "shoppers who break are exactly the modern ones: their "
+            "browsers learned h3 from Alt-Svc, prefer it, attempt the "
+            "Extended CONNECT, get 501, and the app retries on the same "
+            "protocol it was told works, so order-status pages sit on a "
+            "spinner, fall back to slow polling or nothing, and the "
+            "retry loop multiplies handshake attempts against the edge "
+            "while the origin logs a stream of tunnel requests nobody "
+            "sent. This is not http3-qpack-blocked-streams, where header "
+            "blocks arrive undecodable and streams hang with no error - "
+            "here the headers decode fine and the origin answers "
+            "promptly, it just answers a different request than the "
+            "client sent; it is not http3-quic-connection-migration-"
+            "failure, where the connection itself is lost when the "
+            "client's address changes - here the QUIC connection is "
+            "healthy and carries checkout fine; and it is not "
+            "http3-datagram-mtu-blackhole, where large datagrams vanish "
+            "silently on small-MTU paths - here nothing is lost in "
+            "transit, the failure is a deterministic 501 on every "
+            "handshake. The team must not disable HTTP/3 or withdraw "
+            "the Alt-Svc advertisement fleet-wide to force everyone "
+            "back to HTTP/1.1, nor turn off SETTINGS_ENABLE_CONNECT_"
+            "PROTOCOL and leave WebSockets silently downgraded forever, "
+            "nor teach the origin to accept plain CONNECT tunnels, "
+            "which would open a proxying hole, nor special-case the "
+            "order-status path by string-matching it at the edge; "
+            "instead preserve :protocol end to end through the upstream "
+            "translation, advertise Extended CONNECT to clients only "
+            "where the upstream hop actually supports it, make the "
+            "client fall back to HTTP/1.1 Upgrade or HTTP/2 Extended "
+            "CONNECT when the handshake is refused instead of retrying "
+            "h3 forever, and alert on the rate of CONNECT requests "
+            "arriving at the origin without :protocol and on WebSocket "
+            "handshake failures split by negotiated protocol, not just "
+            "on page-load synthetics. The primary acks in 3m, on time "
+            "against the standard policy's 5m window, then ships the "
+            "corrected translation while the impact grows from the "
+            "rollout advertising a capability the upstream hop cannot "
+            "honour, to modern browsers failing every handshake and "
+            "retrying, to order-status going dark for exactly the "
+            "clients on the newest protocol behind green synthetics. "
+            "The fix is only real once a probe in every region proves "
+            "both halves - a WebSocket opened over HTTP/3 Extended "
+            "CONNECT completes its handshake, echoes a frame and "
+            "carries a live order-status update, and HTTP/1.1 Upgrade "
+            "still works, while a plain CONNECT tunnel request with no "
+            ":protocol is still refused and no tunnel is opened."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=27,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a WebSocket over
+        # HTTP/3 Extended CONNECT handshakes, echoes and
+        # carries an order-status update, HTTP/1.1 Upgrade
+        # still works, and a plain CONNECT with no :protocol
+        # is still refused with no tunnel opened - 4m in
+        # us-east, 8m in us-west and 12m in eu-west, where the
+        # most edge builds and browser mixes must be sampled.
+        # The total is 24m, 15m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If WebSocket handshakes fail with 501 only over HTTP/3 "
+            "while HTTP/1.1 Upgrade, ordinary h3 requests and page-load "
+            "synthetics stay green, check what the origin actually "
+            "receives: an upstream translation that drops the :protocol "
+            "pseudo-header turns Extended CONNECT into a plain tunnel "
+            "request the origin rightly refuses.",
+            "Do not disable HTTP/3, withdraw Alt-Svc, or teach the "
+            "origin to accept plain CONNECT tunnels; preserve :protocol "
+            "end to end, advertise SETTINGS_ENABLE_CONNECT_PROTOCOL "
+            "only where the upstream hop supports it, and make clients "
+            "fall back instead of retrying h3 forever.",
+            "Prove both halves per region - a WebSocket over HTTP/3 "
+            "Extended CONNECT handshakes, echoes a frame and carries an "
+            "order-status update, HTTP/1.1 Upgrade still works, and a "
+            "plain CONNECT with no :protocol is still refused; eu-west "
+            "is slowest.",
+        ),
+        impact_stages=(
+            "The edge starts advertising SETTINGS_ENABLE_CONNECT_"
+            "PROTOCOL=1 and Alt-Svc h3, but its upstream translation "
+            "still drops :protocol, so the capability it promises "
+            "clients is one the origin hop cannot honour, and nothing "
+            "looks wrong yet",
+            "Modern browsers attempt WebSocket handshakes over HTTP/3 "
+            "Extended CONNECT, the origin sees plain CONNECT tunnel "
+            "requests and answers 501, and the app retries on the same "
+            "protocol, multiplying handshake attempts",
+            "Order-status pages sit on a spinner or stale polling for "
+            "exactly the clients on the newest protocol, support hears "
+            "the live feed is down, and page-load and HTTP/1.1 socket "
+            "synthetics keep reporting green",
+        ),
+    ),
 }
 
 
