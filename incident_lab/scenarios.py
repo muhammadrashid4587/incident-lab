@@ -11633,6 +11633,161 @@ SCENARIOS = {
             "HTTP errors",
         ),
     ),
+    "kubernetes-pod-security-standards-restricted": Scenario(
+        name="kubernetes-pod-security-standards-restricted",
+        service="checkout-platform",
+        title=(
+            "Enforcing the restricted Pod Security Standard on the "
+            "checkout namespace rejects every replacement pod for "
+            "missing securityContext fields, so a routine rollout "
+            "drains capacity that admission will not let back while "
+            "the already-running replicas keep serving and look "
+            "healthy"
+        ),
+        severity="critical",
+        description=(
+            "The platform team finishes a Pod Security Admission "
+            "rollout by relabelling the checkout namespace from "
+            "pod-security.kubernetes.io/warn=restricted and "
+            "audit=restricted to "
+            "pod-security.kubernetes.io/enforce=restricted, with "
+            "enforce-version=latest, ahead of the workload actually "
+            "complying. Nothing happens at first, which is the trap: "
+            "Pod Security Admission evaluates pods when they are "
+            "created or updated, it does not evict or re-check pods "
+            "that are already running, so the twelve existing "
+            "checkout replicas keep serving and every dashboard stays "
+            "green. The bill arrives with the next routine change - a "
+            "rolling deploy, an HPA scale-out for a sale, or a node "
+            "drain. The Deployment object itself is admitted, because "
+            "admission is checking pods, not the Deployment, so "
+            "kubectl apply reports success; then the ReplicaSet tries "
+            "to create each replacement pod and the API server "
+            "forbids it, naming the restricted violations the warn "
+            "and audit labels had been reporting unheeded for weeks: "
+            "containers with no securityContext at all, so "
+            "runAsNonRoot is unset rather than true, "
+            "allowPrivilegeEscalation is unset and therefore defaults "
+            "to true, no seccompProfile of type RuntimeDefault or "
+            "Localhost is set, and capabilities are not dropped to "
+            "ALL - and the same checks apply to the init container "
+            "and the logging sidecar, not just the main container, so "
+            "fixing one container still leaves the pod rejected. "
+            "There is no Pending pod to describe, because the pod was "
+            "never created; the only evidence is FailedCreate events "
+            "on the ReplicaSet and a desired-versus-available replica "
+            "gap that widens as old pods terminate on schedule and no "
+            "replacements are admitted, until checkout is running on "
+            "a fraction of its capacity, queues, and times out - "
+            "while the image is fine, the nodes have room, RBAC "
+            "allows the deploy, and namespaces still on warn or "
+            "baseline deploy normally, so the failure follows the "
+            "namespace label, not the release. This is not "
+            "kubernetes-admission-webhook-timeout, where a validating "
+            "webhook is unreachable and failurePolicy Fail rejects "
+            "writes indiscriminately - here the built-in admission "
+            "controller is healthy and is rejecting exactly the pods "
+            "the policy says to reject; it is not "
+            "kubernetes-network-policy-deny-all, where pods run Ready "
+            "and their traffic is dropped - here no new pod exists to "
+            "send traffic; and it is not "
+            "kubernetes-topology-spread-skew or "
+            "kubernetes-priority-preemption, where pods are created "
+            "and sit Pending unscheduled beside spare capacity - here "
+            "creation itself is forbidden, so there is nothing for "
+            "the scheduler to place. The team must not relabel the "
+            "namespace enforce=privileged or exempt checkout and "
+            "leave it there, which restores capacity by abandoning "
+            "the standard the rollout was for, nor delete the labels, "
+            "nor run the pods in a different, unlabelled namespace, "
+            "nor set runAsNonRoot=true alone on an image whose USER "
+            "is root, which merely trades an admission rejection for "
+            "a kubelet CreateContainerConfigError; instead make every "
+            "container in the pod spec - main, init and sidecar - "
+            "actually restricted-compliant: runAsNonRoot=true with a "
+            "non-zero runAsUser and an image that can run as that "
+            "user, allowPrivilegeEscalation=false, seccompProfile "
+            "type RuntimeDefault, and capabilities drop ALL, adding "
+            "back only NET_BIND_SERVICE if the process truly must "
+            "bind a low port rather than moving it to an unprivileged "
+            "port, then roll the namespace back through warn and "
+            "audit with the violations treated as release-blocking, "
+            "pin enforce-version to the version the manifests were "
+            "tested against instead of latest drifting under them, "
+            "gate manifests in CI with a server-side dry-run against "
+            "a restricted namespace so a non-compliant pod spec fails "
+            "the pipeline instead of the rollout, and alert on "
+            "ReplicaSet FailedCreate events and "
+            "desired-versus-available replica gaps, not just on pod "
+            "health. The primary acks in 4m, on time against the "
+            "standard policy's 5m window, then ships the compliant "
+            "pod spec while the impact grows from the enforce label "
+            "landing silently on running pods, to replacement pods "
+            "forbidden at creation during the rollout, to capacity "
+            "draining away behind a successful kubectl apply. The fix "
+            "is only real once a probe in every region proves both "
+            "halves - a fresh checkout rollout and scale-out under "
+            "enforce=restricted create pods that go Ready and "
+            "complete checkout, while a synthetic non-compliant pod "
+            "in the same namespace, privileged or missing the "
+            "restricted fields, is still forbidden at creation and a "
+            "compliant synthetic pod is admitted."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a fresh rollout
+        # and scale-out admitted Ready under
+        # enforce=restricted, and a synthetic non-compliant
+        # pod in the same namespace still forbidden - 5m in
+        # us-east, 8m in us-west and 13m in eu-west, where
+        # the most namespaces and sidecar variants have to
+        # be checked. The total is 26m, 17m more than the
+        # 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If kubectl apply succeeds but no replacement pods "
+            "appear, read the ReplicaSet's FailedCreate events before "
+            "the scheduler: a forbidden pod creation naming "
+            "restricted violations is Pod Security Admission "
+            "enforcing on the namespace, and already-running pods are "
+            "never re-checked, so the gap only opens when something "
+            "replaces them.",
+            "Do not relabel the namespace privileged or exempt "
+            "checkout to get capacity back; make every container - "
+            "main, init and sidecar - restricted-compliant: "
+            "runAsNonRoot with a non-zero user the image can run as, "
+            "allowPrivilegeEscalation=false, seccompProfile "
+            "RuntimeDefault, capabilities drop ALL.",
+            "Prove both halves per region - a fresh rollout and "
+            "scale-out under enforce=restricted go Ready and complete "
+            "checkout, while a synthetic non-compliant pod in the "
+            "same namespace is still forbidden and a compliant one is "
+            "admitted; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The checkout namespace is relabelled enforce=restricted "
+            "with enforce-version=latest before the workload "
+            "complies, but Pod Security Admission only checks pods at "
+            "creation, so the running replicas keep serving and "
+            "nothing looks wrong",
+            "A routine rollout, scale-out or node drain asks the "
+            "ReplicaSet for replacement pods and the API server "
+            "forbids each creation for missing runAsNonRoot, "
+            "allowPrivilegeEscalation, seccompProfile and "
+            "capabilities drop ALL, across main, init and sidecar "
+            "containers",
+            "Old pods terminate on schedule with no replacements "
+            "admitted, desired-versus-available replicas diverge, and "
+            "checkout queues and times out on a fraction of its "
+            "capacity behind a successful kubectl apply",
+        ),
+    ),
 }
 
 
