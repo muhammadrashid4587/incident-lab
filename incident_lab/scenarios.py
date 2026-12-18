@@ -10468,6 +10468,137 @@ SCENARIOS = {
         ),
     ),
 
+
+    "kubernetes-oomkill-memory-limit": Scenario(
+        name="kubernetes-oomkill-memory-limit",
+        service="checkout-platform",
+        title=(
+            "A cost-optimisation rollout sets checkout's memory limit below "
+            "its peak working set, so healthy pods are OOMKilled at sale "
+            "traffic while the nodes sit half empty"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs twelve replicas on Kubernetes with a memory "
+            "request of 1Gi and a memory limit of 2Gi, and its measured "
+            "working set - heap, off-heap buffers, the injected sidecar and "
+            "page cache the kernel charges to the container's cgroup - "
+            "peaks at about 1.4Gi during a sale. A cost-optimisation "
+            "rollout then right-sizes from average rather than peak usage "
+            "and sets request and limit both to 768Mi, reasoning that equal "
+            "request and limit means Guaranteed QoS and therefore "
+            "protection. But QoS class only orders eviction under node "
+            "memory pressure; it does not raise the cgroup ceiling, and a "
+            "memory limit is a hard cap, not a scheduling hint: when a "
+            "container's usage crosses it the kernel OOM-kills a process in "
+            "that cgroup even though the node has gigabytes free. Nothing "
+            "breaks at ordinary traffic, where the working set sits near "
+            "600Mi, but at sale peak the cart cache and TLS buffers push "
+            "every pod toward its real 1.4Gi peak, each crosses 768Mi, and "
+            "the kernel kills the checkout process - exit code 137, reason "
+            "OOMKilled, restart count climbing - in the middle of "
+            "checkouts. Restarted pods come back cold, readiness flaps, the "
+            "survivors absorb the dead pods' traffic and cross the limit "
+            "sooner, so the kills cascade across the fleet while node "
+            "memory graphs stay half empty, no pod is evicted, the HPA sees "
+            "unremarkable CPU, and the deployment itself rolled out cleanly "
+            "days earlier. This is not memory-leak, where an unbounded "
+            "cache climbs steadily until any limit is crossed and rolling "
+            "back plus capping the cache is the fix - here memory is flat "
+            "and bounded, the working set is legitimate, and only the "
+            "ceiling moved below it; it is not "
+            "kubernetes-priority-preemption, where the scheduler removes "
+            "pods to place higher-priority work - here nothing is preempted "
+            "and the kernel kills from inside the cgroup; and it is not "
+            "kubernetes-vpa-hpa-conflict, where the replica count itself is "
+            "wrong - here twelve replicas is right and each one dies at the "
+            "same memory line. The team must not remove the memory limit or "
+            "raise it to the size of a node, which trades a contained "
+            "cgroup kill for node-level OOM and eviction of neighbours and "
+            "destroys binpacking, nor only raise the request, which changes "
+            "scheduling and QoS but leaves the 768Mi cap exactly where it "
+            "kills, nor just add replicas or restart pods, since every "
+            "replica still dies when its own working set crosses the line; "
+            "instead set the limit above the measured peak working set with "
+            "headroom - heap, off-heap, sidecar and charged page cache "
+            "counted, not average RSS alone - keep the request near typical "
+            "usage so scheduling stays honest, size the runtime heap "
+            "against the cgroup limit rather than host memory, bound the "
+            "cart cache and queues so the peak itself is predictable, "
+            "load-test at sale peak before the next right-sizing, and alert "
+            "on working set as a share of limit, OOMKilled events and "
+            "restart rate so a limit drifting toward the working set pages "
+            "before shoppers do. The primary acks in 3m, on time against "
+            "the standard policy's 5m window, then restores a limit above "
+            "the peak working set while the impact grows from a right-sized "
+            "limit below the peak to pods OOMKilled mid-checkout to "
+            "survivors absorbing traffic and crossing the limit in cascade. "
+            "The fix is only real once a probe in every region proves both "
+            "halves - sale-peak load completes checkouts with no OOMKill or "
+            "restart and working-set headroom to spare, while a test "
+            "container that genuinely exceeds its own limit is still "
+            "OOMKilled, so the isolation the limit exists for still holds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=25,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - sale-peak load
+        # completing checkouts with no OOMKill or restart and
+        # headroom to spare, and a test container that
+        # genuinely exceeds its limit still OOMKilled - 4m in
+        # us-east, 7m in us-west and 12m in eu-west, where the
+        # fleet is largest and each cluster's limits are
+        # re-audited against peak working sets.
+        # The total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            (
+            "If pods die with exit code 137 and reason OOMKilled while node "
+            "memory is half empty and nothing is evicted, suspect the "
+            "container's own cgroup limit, not node pressure: compare "
+            "working set at peak, sidecar and page cache included, against "
+            "the limit that was just right-sized."
+        ),
+            (
+            "Do not remove the limit, raise only the request, or just add "
+            "replicas; set the limit above the measured peak working set "
+            "with headroom, keep the request near typical usage, size the "
+            "heap against the cgroup, and alert on working set as a share "
+            "of limit."
+        ),
+            (
+            "Prove both halves per region - sale-peak load completes "
+            "checkouts with no OOMKill or restart and headroom to spare, "
+            "while a test container that genuinely exceeds its limit is "
+            "still OOMKilled; eu-west is slowest."
+        ),
+        ),
+        impact_stages=(
+            (
+            "A cost-optimisation rollout sets checkout's memory request and "
+            "limit both to 768Mi from average usage, below its roughly "
+            "1.4Gi peak working set, mistaking Guaranteed QoS for "
+            "protection against the cgroup cap"
+        ),
+            (
+            "At sale peak the cart cache and TLS buffers push pods across "
+            "768Mi and the kernel OOM-kills checkout processes mid-checkout "
+            "- exit code 137, restart counts climbing - while the nodes sit "
+            "half empty and nothing is evicted"
+        ),
+            (
+            "Restarted pods come back cold, readiness flaps, and survivors "
+            "absorb the dead pods' traffic and cross the limit sooner, so "
+            "OOMKills cascade across the fleet and shoppers time out"
+        ),
+        ),
+    ),
+
 }
 
 
