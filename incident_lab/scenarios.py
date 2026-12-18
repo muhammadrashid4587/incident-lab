@@ -11788,6 +11788,170 @@ SCENARIOS = {
             "capacity behind a successful kubectl apply",
         ),
     ),
+    "quic-retry-token-validation-failure": Scenario(
+        name="quic-retry-token-validation-failure",
+        service="checkout-edge",
+        title=(
+            "A QUIC Retry token validator compares the token's "
+            "original destination connection ID with the retry "
+            "Initial's destination connection ID, which must "
+            "differ, so every address-validation token the edge "
+            "issues is rejected as invalid and new HTTP/3 "
+            "checkouts loop before TLS while established "
+            "connections stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "During a spoofed-source UDP flood the checkout edge "
+            "turns on QUIC Retry for clients whose address has "
+            "not yet been validated, exactly what Retry is for: "
+            "instead of committing handshake state to a possibly "
+            "spoofed source, the server answers the first Initial "
+            "with a Retry packet carrying an opaque, "
+            "integrity-protected token and a fresh source "
+            "connection ID, and the client proves it can receive "
+            "at its address by sending a new Initial that echoes "
+            "the token and uses that Retry source connection ID "
+            "as its destination connection ID. The token itself "
+            "is sound - sealed with the fleet key, unexpired, "
+            "bound to the client address, the original "
+            "destination connection ID from the first Initial "
+            "and the Retry source connection ID - but a "
+            "validator refactor reuses a generic connection-ID "
+            "check and compares the original destination "
+            "connection ID recovered from the token against the "
+            "destination connection ID in the second Initial's "
+            "header. Those two values must differ: the first is "
+            "the client-chosen ID from before the Retry, the "
+            "second is the server-chosen Retry source connection "
+            "ID the client was told to switch to, so the check "
+            "fails for every correctly behaving client and the "
+            "edge closes each retried Initial with "
+            "INVALID_TOKEN. The client, having no token the "
+            "server will accept, starts again from an "
+            "unvalidated address, is sent another Retry, echoes "
+            "that token correctly and is rejected again, so new "
+            "HTTP/3 checkouts spin through Initial, Retry, "
+            "Initial, INVALID_TOKEN without ever reaching TLS, "
+            "an HTTP request or a 5xx, and the HTTP/2 fallback "
+            "is delayed because each attempt looks like "
+            "progress. Established connections never see it, "
+            "clients presenting a valid NEW_TOKEN from an "
+            "earlier connection skip Retry and connect, and the "
+            "synthetic checks reuse a validated address, so "
+            "dashboards built on live connections and TCP stay "
+            "green while first-time and returning-after-expiry "
+            "shoppers cannot check out - and the unit tests "
+            "missed it because their fixture used the same "
+            "connection ID for the original destination and the "
+            "Retry source, the one case where the wrong "
+            "comparison passes. This is not "
+            "quic-version-negotiation-grease, where the client "
+            "misreads the version list before any Retry; it is "
+            "not http3-quic-connection-migration-failure, where "
+            "an established connection changes source address "
+            "and lands on a node without its state - here no "
+            "connection is ever established and the token is "
+            "stateless by design; and it is not "
+            "tls-hello-retry-request-cookie-failure, the "
+            "analogous TLS cookie sealed with per-node keys - "
+            "here the fleet key opens the token fine and the "
+            "failure is the connection-ID comparison after it "
+            "opens. The team must not turn Retry off under a "
+            "spoofed-source flood, which commits state to "
+            "unvalidated addresses and gives up the "
+            "anti-amplification protection that limits the "
+            "server to three times the bytes received before "
+            "validation, nor accept any token that merely "
+            "decrypts, nor pin clients to the issuing node to "
+            "make stateful tokens work; instead fix the "
+            "validator to check what the token actually binds - "
+            "its integrity and expiry, the client address it "
+            "was issued to, and that the second Initial's "
+            "destination connection ID equals the Retry source "
+            "connection ID sealed in the token - and recover "
+            "the original destination connection ID from the "
+            "token for the transport parameters rather than "
+            "expecting it in the header, add an interop test "
+            "whose original and Retry connection IDs differ as "
+            "they do on the wire, and alert on INVALID_TOKEN "
+            "closes and on the Retry-to-accepted-Initial "
+            "conversion rate, not just on handshake completions. "
+            "The primary acks in 3m, on time against the "
+            "standard policy's 5m window, then ships the "
+            "corrected validator while the impact grows from "
+            "Retry being enabled for unvalidated addresses, to "
+            "every correctly echoed token rejected as invalid, "
+            "to new checkouts looping through Retry and "
+            "INVALID_TOKEN with no TLS handshake. The fix is "
+            "only real once a probe in every region proves both "
+            "halves - a client from an unvalidated address "
+            "echoes its Retry token with the Retry source "
+            "connection ID as destination and completes "
+            "checkout, while a tampered, expired or "
+            "wrong-address token is still rejected with "
+            "INVALID_TOKEN, creates no handshake state and "
+            "draws no response larger than the "
+            "anti-amplification limit allows."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=23,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a correctly
+        # echoed Retry token accepted through to checkout,
+        # and a tampered, expired or wrong-address token
+        # still rejected without state or amplification -
+        # 4m in us-east, 8m in us-west and 12m in eu-west,
+        # where the most anycast nodes must be sampled from
+        # unvalidated addresses. The total is 24m, 15m more
+        # than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If new HTTP/3 clients loop Initial, Retry, "
+            "Initial, INVALID_TOKEN while established "
+            "connections stay green, compare the connection "
+            "IDs: the token binds the original destination "
+            "connection ID, but the retried Initial's "
+            "destination must be the Retry source connection "
+            "ID, so a validator expecting them to match "
+            "rejects every correct client.",
+            "Do not turn Retry off under a spoofed-source "
+            "flood or accept any token that decrypts; check "
+            "integrity, expiry and client address, require "
+            "the header destination to equal the Retry source "
+            "connection ID sealed in the token, and recover "
+            "the original destination ID from the token.",
+            "Prove both halves per region - an unvalidated "
+            "client echoing its token completes checkout, "
+            "while a tampered, expired or wrong-address token "
+            "is still INVALID_TOKEN with no state created and "
+            "no amplification past three times the bytes "
+            "received; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Retry is enabled for unvalidated client addresses "
+            "during a spoofed-source UDP flood, and the edge "
+            "issues sound, fleet-sealed tokens bound to the "
+            "client address, the original destination "
+            "connection ID and the Retry source connection ID",
+            "The validator compares the token's original "
+            "destination connection ID with the retried "
+            "Initial's destination connection ID, which must "
+            "be the different, server-chosen Retry source ID, "
+            "so every correctly echoed token is closed as "
+            "INVALID_TOKEN",
+            "New HTTP/3 checkouts loop through Initial, Retry "
+            "and INVALID_TOKEN without reaching TLS while "
+            "established connections, NEW_TOKEN clients and "
+            "validated synthetics stay green, so only "
+            "first-time shoppers are locked out",
+        ),
+    ),
 }
 
 

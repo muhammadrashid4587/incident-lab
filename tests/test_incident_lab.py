@@ -27609,6 +27609,220 @@ class TestKubernetesPodSecurityStandardsRestrictedScenario(
         self.assertIn("81/100", out)
 
 
+
+class TestQuicRetryTokenValidationFailureScenario(
+        unittest.TestCase):
+    """quic-retry-token-validation-failure: Retry is turned
+    on for unvalidated addresses during a spoofed-source UDP
+    flood, but the validator compares the token's original
+    destination connection ID with the retried Initial's
+    destination connection ID - which must be the different,
+    server-chosen Retry source connection ID - so every
+    correctly echoed token is closed as INVALID_TOKEN and
+    new HTTP/3 checkouts loop before TLS while established
+    connections and NEW_TOKEN clients stay green.
+
+    Distinct from quic-version-negotiation-grease (the
+    client misreads the version list before any Retry),
+    from http3-quic-connection-migration-failure (an
+    established connection lands on a node without its
+    state; here no connection is established) and from
+    tls-hello-retry-request-cookie-failure (a TLS cookie
+    sealed with per-node keys; here the fleet key opens the
+    token and the connection-ID comparison then fails).
+
+    The primary acks on time in 3m, mitigates in 23m and
+    scores 95, burning 60.2% of the monthly error budget.
+    Confirming a correctly echoed Retry token completes
+    checkout while a tampered, expired or wrong-address
+    token is still rejected without state or amplification,
+    in every region, costs 24m: 4m in us-east, 8m in
+    us-west and 12m in eu-west, where the most anycast
+    nodes must be sampled - so mitigation lands at 50m and
+    the score drops to 83, 7 points below the 90 the
+    3m-default costs scored, and the burn reaches 115.7%.
+    """
+
+    NAME = "quic-retry-token-validation-failure"
+
+    def test_quic_retry_token_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-edge")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 24)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_95(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 26)
+        self.assertEqual(score.time_to_resolve_min, 37)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (3m ack inside 5m grace) - 5 (26m to
+        # mitigate past the 15m grace, halved) = 95.
+        self.assertEqual(score.points, 95)
+        self.assertEqual(score.downtime_min, 26)
+        self.assertEqual(score.error_budget_burn_pct, 60.2)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get(self.NAME).impact_stages[:1]))
+
+    def test_verified_per_region_scores_83(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 24)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 12})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(7, "us-east"), (15, "us-west"),
+             (27, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (4m)",
+             "fix confirmed in us-west (8m)",
+             "fix confirmed in eu-west (12m)"])
+        self.assertEqual(score.time_to_mitigate_min, 50)
+        self.assertEqual(score.time_to_resolve_min, 61)
+        # 100 - 0 - 0 - 17 (50m past 15m grace, halved) = 83.
+        self.assertEqual(score.points, 83)
+        self.assertEqual(score.downtime_min, 50)
+        self.assertEqual(score.error_budget_burn_pct, 115.7)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 4m, us-west 8m, eu-west 12m, +24m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 4, "us-west": 8, "eu-west": 12})
+
+    def test_default_cost_run_scores_90(self):
+        default = replace(
+            get(self.NAME),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 35)
+        self.assertEqual(result.score.time_to_resolve_min, 46)
+        self.assertEqual(result.score.points, 90)
+        self.assertEqual(result.score.error_budget_burn_pct, 81.0)
+
+    def test_what_if_turning_verification_on_costs_12_points(self):
+        base = simulate(get(self.NAME), DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 83)
+        self.assertEqual(outcome.points_delta, -12)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get(self.NAME), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 23\nresolve 11\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 83)
+        plain_drill = run_drill(
+            get(self.NAME), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 23\nresolve 11\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get(self.NAME), DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 95)
+
+    def test_template_round_trips_quic_retry_token(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {self.NAME: data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_shift_runs_quic_retry_token_like_a_run(self):
+        # Burns 60.2% and disk-full another 53.2% (113.4%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get(self.NAME),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [95, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 113.4)
+        self.assertEqual(shift.shift_points, 63.7)
+        verified = simulate_shift(
+            [get(self.NAME)], DEFAULT_POLICY,
+            slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [83])
+        self.assertEqual(verified.total_burn_pct, 115.7)
+
+    def test_cli_runs_quic_retry_token(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("95/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     24m "
+            "(us-east 4m, us-west 8m, eu-west 12m)", out)
+        self.assertIn("83/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -28830,7 +29044,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.159.0", text)
+        self.assertIn("Generated by incident-lab 0.160.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -29033,7 +29247,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.159.0")
+                         "incident-lab 0.160.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -29694,7 +29908,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.159.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.160.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
