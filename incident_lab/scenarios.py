@@ -10865,6 +10865,143 @@ SCENARIOS = {
         ),
     ),
 
+
+    "http3-qpack-blocked-streams": Scenario(
+        name="http3-qpack-blocked-streams",
+        service="checkout-edge",
+        title=(
+            "An HTTP/3 rollout lets the edge encoder reference "
+            "QPACK dynamic-table entries before their inserts are "
+            "acknowledged, so request streams block waiting for "
+            "the encoder stream while the QUIC connection itself "
+            "stays healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge re-encodes shopper requests to the "
+            "origin over pooled HTTP/3 connections, where QPACK "
+            "compresses headers with a dynamic table shared across "
+            "streams: the encoder inserts entries on its dedicated "
+            "unidirectional encoder stream, the decoder acknowledges "
+            "them on the decoder stream, and a request stream's "
+            "header block names a Required Insert Count - the "
+            "dynamic entries it references must have been received "
+            "before it can be decoded. QUIC streams are independent, "
+            "so a request stream can arrive before the encoder-stream "
+            "data it depends on; the decoder then blocks that stream, "
+            "buffering its header block until the inserts land, and "
+            "SETTINGS_QPACK_BLOCKED_STREAMS is the decoder's promise "
+            "of how many streams it will buffer that way - the encoder "
+            "must never risk blocking more than that. The origin "
+            "advertises a 4096-octet table and 16 blocked streams. "
+            "An HTTP/3 rollout that turns on aggressive indexing of "
+            "per-shopper headers - session, consent and experiment "
+            "fields - starts referencing freshly inserted entries on "
+            "dozens of concurrent request streams immediately, before "
+            "any Insert Count Increment comes back, and treats the "
+            "blocked-streams limit as a buffering hint rather than a "
+            "hard encoder-side cap. While the encoder stream keeps "
+            "up nothing looks wrong, but when its packets are lost or "
+            "reordered the inserts lag, request streams arrive "
+            "referencing a Required Insert Count the origin has not "
+            "received, and they block - first sixteen, then far "
+            "beyond the advertised limit, header blocks buffered and "
+            "undecodable, checkouts hanging with no error and no "
+            "reset. The QUIC connection is healthy, loss recovery is "
+            "working, small requests and synthetics whose headers "
+            "come from the static table decode instantly, and "
+            "HTTP/2 fallback is unaffected, so transport dashboards "
+            "stay green while head-of-line blocking - the thing "
+            "QUIC stream independence was supposed to remove - "
+            "returns at the header layer; shopper retries open fresh "
+            "streams that reference the same unacknowledged entries "
+            "and block behind the same missing inserts. This is not "
+            "http2-hpack-dynamic-table-eviction, where header blocks "
+            "are large but always decodable because HPACK inserts "
+            "travel in order on the one connection - here the blocks "
+            "are small and simply cannot be decoded yet; it is not "
+            "http2-flow-control-window-stall, where a sender waits "
+            "for DATA credit - here the bytes arrived and the "
+            "decoder is waiting for inserts; and it is not "
+            "http3-quic-connection-migration-failure, where the "
+            "path itself breaks - here the path and connection are "
+            "fine and only the header dependency stalls. The team "
+            "must not raise SETTINGS_QPACK_BLOCKED_STREAMS to buffer "
+            "more blocked streams, which trades the stall for "
+            "unbounded header memory and worse tail latency, nor "
+            "grow the dynamic table, nor disable QPACK or HTTP/3 "
+            "for good; instead cap the streams that can block well "
+            "under the peer's advertised limit, reference a dynamic "
+            "entry only once its insert is acknowledged (or send "
+            "volatile per-shopper fields as literals until it is), "
+            "prioritise the encoder stream so inserts are never the "
+            "slowest bytes on the connection, and alert on blocked-"
+            "stream count and duration, Required Insert Count lag "
+            "against known received count, and unacknowledged "
+            "encoder-stream bytes. The primary acks in 3m, on time "
+            "against the standard policy's 5m window, then caps "
+            "blockable streams and waits for insert acknowledgements "
+            "while the impact grows from an encoder referencing "
+            "unacknowledged entries to request streams blocked past "
+            "the advertised limit to retries blocking behind the "
+            "same missing inserts. The fix is only real once a "
+            "probe in every region proves both halves - concurrent "
+            "checkouts with dynamic headers complete even while the "
+            "encoder stream is deliberately delayed, with blocked "
+            "streams staying under the cap, while a synthetic stream "
+            "referencing an insert count that never arrives is "
+            "cancelled at the bound rather than buffered forever, "
+            "so the memory bound the limit exists for still holds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=25,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - concurrent
+        # checkouts with dynamic headers completing while
+        # the encoder stream is delayed, blocked streams
+        # under the cap, and a stream referencing inserts
+        # that never arrive cancelled at the bound - 4m in
+        # us-east, 7m in us-west and 12m in eu-west, where
+        # consent variants make per-shopper headers most
+        # varied and the dynamic table churns fastest.
+        # The total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If HTTP/3 checkouts hang with a healthy QUIC "
+            "connection and static-header synthetics stay green, "
+            "check QPACK blocking: blocked-stream count, Required "
+            "Insert Count against known received count, and "
+            "unacknowledged encoder-stream bytes.",
+            "Do not raise SETTINGS_QPACK_BLOCKED_STREAMS or grow "
+            "the table; cap blockable streams under the peer's "
+            "advertised limit and reference dynamic entries only "
+            "once their inserts are acknowledged.",
+            "Prove both halves per region - concurrent dynamic-"
+            "header checkouts complete with the encoder stream "
+            "delayed and blocked streams under the cap, while a "
+            "stream referencing inserts that never arrive is "
+            "cancelled at the bound; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "An HTTP/3 rollout indexes per-shopper headers and "
+            "references fresh QPACK dynamic entries on concurrent "
+            "streams before their inserts are acknowledged",
+            "Encoder-stream packets lag and request streams arrive "
+            "referencing a Required Insert Count the origin has "
+            "not received, blocking far past the advertised 16 "
+            "while the QUIC connection stays healthy",
+            "Shoppers retry on fresh streams that reference the "
+            "same unacknowledged entries and block behind the "
+            "same missing inserts, so checkout hangs with no "
+            "error any transport dashboard explains",
+        ),
+    ),
+
 }
 
 
