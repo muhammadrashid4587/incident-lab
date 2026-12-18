@@ -9707,6 +9707,153 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-max-concurrent-streams-churn": Scenario(
+        name="http2-max-concurrent-streams-churn",
+        service="checkout-edge",
+        title=(
+            "Attackers pin checkout's HTTP/2 edge at its "
+            "advertised SETTINGS_MAX_CONCURRENT_STREAMS limit "
+            "with half-open streams and refill every freed "
+            "slot at once, so per-stream scheduling and stream "
+            "state churn starve legitimate checkouts"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections. SETTINGS_MAX_CONCURRENT_STREAMS is "
+            "the limit an endpoint advertises for how many "
+            "streams a peer may have open at once on one "
+            "connection; browsers open a few dozen parallel "
+            "streams for a page's assets and a sane server "
+            "advertises around a hundred. A performance tuning "
+            "change raises the edge's advertised limit to "
+            "1,000 for asset-heavy pages, and nothing else "
+            "bounds what that invites: no per-connection "
+            "stream-open rate budget, no timeout for a stream "
+            "that sends HEADERS without END_STREAM and then "
+            "trickles or stalls, no cap on the stream state a "
+            "connection may hold, and a scheduler that shares "
+            "worker time per stream rather than per "
+            "connection. Attackers on a modest number of "
+            "connections open streams until each connection "
+            "sits at the advertised cap, hold them half-open "
+            "with incomplete request bodies, and the moment a "
+            "stream times out, completes or is cancelled they "
+            "open a replacement, so the stream tables stay "
+            "pinned at the cap while stream state, header "
+            "buffers, timers and scheduler entries churn "
+            "through allocation and teardown. Because "
+            "scheduling is per stream, one connection holding "
+            "1,000 streams claims roughly a thousand times "
+            "the worker share of a shopper's connection "
+            "holding one checkout stream, and legitimate "
+            "HEADERS and DATA wait behind bookkeeping for "
+            "streams that carry no completable request until "
+            "checkouts time out, while bandwidth stays modest, "
+            "almost no complete request reaches the origin, "
+            "the origin sits idle and HTTP/1.1 clients are "
+            "unaffected. This is not "
+            "http2-rapid-reset-mitigation, where streams are "
+            "reset immediately after HEADERS and never "
+            "accumulate - here concurrency is pinned at the "
+            "cap for minutes and churn only replaces slots as "
+            "they free; it is not http2-priority-starvation, "
+            "where client urgency signals are honoured "
+            "verbatim - here no priority is manipulated and "
+            "sheer stream count wins the scheduler; and it is "
+            "not http2-continuation-flood, where one stream's "
+            "header block never completes - here every header "
+            "block completes and the cost is the number of "
+            "streams held open. The team must not advertise a "
+            "limit of one and break the parallel asset "
+            "loading multiplexing exists for, nor raise the "
+            "limit further or add workers for the churn to "
+            "fill, nor disable HTTP/2, nor block by source "
+            "address while the sources rotate, nor kill every "
+            "long-lived stream and break legitimate "
+            "server-sent events and long polling; instead "
+            "advertise a sane limit near what browsers use, "
+            "budget stream opens per connection, time out "
+            "half-open and idle streams, cap the stream state "
+            "one connection may hold, schedule fairly per "
+            "connection first and per stream within it, close "
+            "a connection that keeps exceeding its churn "
+            "budget with GOAWAY ENHANCE_YOUR_CALM, and alert "
+            "on time-at-cap per connection, stream open and "
+            "close rate, half-open stream age and scheduler "
+            "share by connection. The primary acks in 3m, on "
+            "time against the standard policy's 5m window, "
+            "then bounds the limit and the churn while the "
+            "impact grows from an edge advertising 1,000 "
+            "concurrent streams with no churn budget to "
+            "stream tables pinned at the cap to legitimate "
+            "checkouts timing out behind per-stream "
+            "scheduling while the origin sits idle. The fix "
+            "is only real once a probe in every region proves "
+            "both halves - a client pinning the cap with "
+            "half-open streams and refilling freed slots is "
+            "cut off at its budget with the connection closed "
+            "and a legitimate checkout still completing under "
+            "the churn, while a browser opening dozens of "
+            "parallel asset streams completes them all, a "
+            "long-lived stream stays open and a stream beyond "
+            "the advertised limit is still refused."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=23,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a cap-pinning
+        # churn client cut off at its budget with a checkout
+        # completing under the churn, and dozens of parallel
+        # asset streams completing with a long-lived stream
+        # staying open and an over-limit stream refused - 4m
+        # in us-east, 9m in us-west and 12m in eu-west, where
+        # the edge fleet is largest and each node's limit and
+        # budgets are re-proved. The total is 25m, 16m more
+        # than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 9, "eu-west": 12,
+        },
+        hints=(
+            "If checkouts queue while bandwidth is modest and "
+            "the origin is idle, look at stream occupancy, not "
+            "request rate: connections pinned at the "
+            "advertised SETTINGS_MAX_CONCURRENT_STREAMS cap "
+            "with half-open streams, refilled the moment a "
+            "slot frees, win a per-stream scheduler by sheer "
+            "count.",
+            "Do not advertise a limit of one, raise the limit "
+            "or add workers; advertise a sane limit near what "
+            "browsers use, budget stream opens per connection, "
+            "time out half-open and idle streams, and schedule "
+            "fairly per connection before per stream.",
+            "Prove both halves per region - a cap-pinning "
+            "churn client is cut off with a checkout "
+            "completing under the churn, while dozens of "
+            "parallel asset streams complete, a long-lived "
+            "stream stays open and an over-limit stream is "
+            "refused; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A tuning change raises the edge's advertised "
+            "SETTINGS_MAX_CONCURRENT_STREAMS to 1,000 with no "
+            "stream-open budget, no half-open stream timeout "
+            "and per-stream scheduling",
+            "Attackers pin each connection at the cap with "
+            "half-open streams and refill every freed slot at "
+            "once, churning stream state, timers and scheduler "
+            "entries while carrying no completable request",
+            "Per-stream scheduling gives cap-pinned "
+            "connections a thousand times a shopper's share, "
+            "legitimate checkouts time out behind stream "
+            "bookkeeping on every edge node, and the origin "
+            "sits idle",
+        ),
+    ),
+
 }
 
 
