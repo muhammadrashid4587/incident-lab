@@ -10599,6 +10599,138 @@ SCENARIOS = {
         ),
     ),
 
+
+    "http2-header-list-size-limit": Scenario(
+        name="http2-header-list-size-limit",
+        service="checkout-edge",
+        title=(
+            "A header-hardening rollout drops the origin's HTTP/2 "
+            "header-list limit to 8KB below loyal shoppers' cookie jars, "
+            "so logged-in checkouts are refused while new shoppers and "
+            "synthetics stay green"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 connections and "
+            "forwards requests to the origin over pooled HTTP/2, "
+            "advertising a SETTINGS_MAX_HEADER_LIST_SIZE of 65536 octets, "
+            "and the origin historically accepted header lists up to "
+            "32768 octets. That size is not the bytes on the wire: it is "
+            "the decoded header list, each field counted as its name plus "
+            "its value plus 32 octets of overhead, so HPACK compression "
+            "does not shrink a list below the limit. A header-hardening "
+            "rollout then lowers the origin's limit to 8192 octets to "
+            "bound header memory, without measuring the lists real "
+            "shoppers send or lowering what the edge advertises. "
+            "Logged-in loyal shoppers carry years of accumulated cookies "
+            "- session, consent choices, experiment assignments, loyalty "
+            "and fraud signals, several scoped to the parent domain so "
+            "they ride along on every checkout request - plus user-agent, "
+            "accept and tracing baggage, and their decoded lists "
+            "routinely measure 11KB to 14KB. New shoppers and the "
+            "synthetic checks, with a cookie or two, sit near 1KB and "
+            "stay green, so the rollout passes every dashboard while the "
+            "origin refuses exactly the shoppers most likely to buy: each "
+            "oversized list is rejected before any handler runs, with 431 "
+            "Request Header Fields Too Large or a stream reset, retries "
+            "resend the identical cookie jar and fail identically, and "
+            "clearing cookies fixes it only by logging the shopper out "
+            "and discarding their cart. Nothing is malformed, no single "
+            "header is absurd, the origin is healthy and idle, and the "
+            "failures correlate with account age and cookie-jar size "
+            "rather than with any deploy to checkout itself. This is not "
+            "http2-hpack-dynamic-table-eviction, where compression stops "
+            "amortising and header blocks are large on the wire - here "
+            "the blocks compress fine and the decoded list itself is over "
+            "the cap; it is not http2-continuation-flood, where an "
+            "attacker never finishes a header block - here every block is "
+            "complete, legitimate and refused on size alone; and it is "
+            "not waf-rules-block, where a rule inspects header content "
+            "and blocks it - here no content is inspected and only the "
+            "accounting total matters. The team must not raise the limit "
+            "to unlimited and reopen the header-memory exhaustion the "
+            "hardening meant to close, nor only raise what the edge "
+            "advertises while the origin still refuses at 8192, nor tell "
+            "shoppers to clear cookies, drop the session cookie, or "
+            "disable HTTP/2; instead align the advertised and enforced "
+            "limits, set the origin cap above the measured p99 decoded "
+            "list with headroom (back toward 32768, not infinity), prune "
+            "the cookie jar at the source by expiring stale experiment "
+            "and consent cookies, moving state server-side and scoping "
+            "cookies to the paths and hosts that need them, strip "
+            "internal baggage at the edge before forwarding, add a "
+            "synthetic carrying a realistic loyal-shopper cookie jar, and "
+            "alert on 431 and stream-reset rate broken down by decoded "
+            "header-list size so the next tightening is measured against "
+            "real lists before it ships. The primary acks in 3m, on time "
+            "against the standard policy's 5m window, then aligns the "
+            "limits and prunes the jar while the impact grows from a "
+            "hardened 8KB cap below real lists to loyal shoppers refused "
+            "before any handler runs to retries resending the same jar "
+            "and support telling shoppers to clear cookies. The fix is "
+            "only real once a probe in every region proves both halves - "
+            "a realistic 12KB logged-in cookie jar completes checkout, "
+            "while a genuinely oversized header list is still refused, so "
+            "the memory bound the limit exists for still holds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=27,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a realistic 12KB
+        # logged-in cookie jar completing checkout, and a
+        # genuinely oversized header list still refused - 4m
+        # in us-east, 8m in us-west and 11m in eu-west, where
+        # consent-cookie variants make the jars largest and
+        # each pool's limits are re-audited.
+        # The total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 11,
+        },
+        hints=(
+            (
+            "If logged-in shoppers get 431 or stream resets while new "
+            "shoppers and synthetics stay green, measure the decoded "
+            "header list - name plus value plus 32 octets per field, "
+            "cookies included - against the origin's limit; HPACK "
+            "compression does not shrink that accounting."
+        ),
+            (
+            "Do not raise the limit to unlimited, only raise what the "
+            "edge advertises, or tell shoppers to clear cookies; align "
+            "advertised and enforced limits above the measured p99 list, "
+            "prune and rescope the cookie jar, and strip internal baggage "
+            "at the edge."
+        ),
+            (
+            "Prove both halves per region - a realistic 12KB logged-in "
+            "cookie jar completes checkout, while a genuinely oversized "
+            "header list is still refused; eu-west is slowest."
+        ),
+        ),
+        impact_stages=(
+            (
+            "A header-hardening rollout lowers the origin's HTTP/2 "
+            "header-list limit to 8192 octets without measuring real "
+            "lists, while the edge still advertises 65536"
+        ),
+            (
+            "Loyal shoppers' accumulated cookie jars push decoded lists "
+            "to 11KB-14KB and the origin refuses each one with 431 or a "
+            "stream reset before any handler runs, while new shoppers "
+            "stay green"
+        ),
+            (
+            "Retries resend the identical cookie jar and fail "
+            "identically, clearing cookies logs shoppers out and discards "
+            "carts, and support cannot explain why only the best "
+            "customers fail"
+        ),
+        ),
+    ),
+
 }
 
 
