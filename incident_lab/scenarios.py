@@ -11301,6 +11301,171 @@ SCENARIOS = {
             "synthetics on large-MTU paths stay green",
         ),
     ),
+    "kubernetes-topology-manager-numa-alignment": Scenario(
+        name="kubernetes-topology-manager-numa-alignment",
+        service="checkout-platform",
+        title=(
+            "Best-effort Topology Manager admits checkout with "
+            "exclusive CPUs on one NUMA node and its SR-IOV "
+            "device on the other, so packet DMA crosses the "
+            "interconnect and p99 doubles while the pod runs "
+            "Ready and every resource dashboard stays green"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs twelve Guaranteed replicas on "
+            "dual-socket nodes, sixteen vCPUs on each of two "
+            "NUMA nodes, with the main container requesting "
+            "and limited to exactly 4 CPUs and 8Gi and an "
+            "SR-IOV virtual function from the device plugin "
+            "for its payment-network traffic, so the kubelet "
+            "CPU Manager static policy grants it exclusive "
+            "CPUs. To stop those CPUs, the device and memory "
+            "landing on different NUMA nodes, the platform "
+            "team enables the kubelet Topology Manager with "
+            "--topology-manager-policy=best-effort, reasoning "
+            "that alignment will now be handled. Best-effort "
+            "only tries: it merges the CPU Manager's and "
+            "Device Manager's topology hints and admits the "
+            "pod even when no single NUMA node can satisfy "
+            "them all. On busy nodes that is exactly what "
+            "happens - the exclusive CPUs still free are on "
+            "NUMA node 0 because earlier pods claimed node "
+            "1's, while the only free SR-IOV virtual "
+            "functions sit on a physical function attached "
+            "to NUMA node 1, so checkout is admitted with "
+            "CPUs on node 0 and its network device on node "
+            "1, and with no Memory Manager static policy "
+            "and no per-NUMA reserved memory nothing "
+            "guarantees its pages are local either. Every "
+            "packet the device DMAs into checkout's buffers "
+            "now crosses the socket interconnect, interrupt "
+            "and softirq work lands away from the threads "
+            "that consume it, and remote NUMA accesses "
+            "climb: p99 checkout latency roughly doubles on "
+            "the misaligned replicas while average CPU, CFS "
+            "throttling, restarts, readiness and node "
+            "utilisation all stay green, because nothing is "
+            "short of resources - the resources are simply "
+            "in the wrong place relative to each other. "
+            "Replicas that happened to land aligned on the "
+            "same node type run at normal p99, so the "
+            "latency follows placement, not traffic, and "
+            "only comparing cpuset.cpus and cpuset.mems "
+            "against the virtual function's PCI numa_node, "
+            "with numastat remote-access counters, names "
+            "it. Adding replicas makes it worse, since each "
+            "new pod fragments the remaining exclusive CPUs "
+            "and virtual functions further and more of them "
+            "are admitted misaligned. This is not "
+            "kubernetes-cpu-manager-static-policy, where "
+            "checkout was never pinned at all and shared a "
+            "shrunken pool - here it is pinned to exclusive "
+            "CPUs, just on the opposite NUMA node from its "
+            "device; it is not kubernetes-topology-spread-"
+            "skew, where zone-level spread constraints leave "
+            "replacements Pending - here the scheduler and "
+            "kubelet both admit the pod and it runs Ready; "
+            "and it is not kubernetes-cpu-throttling-cfs-"
+            "quota, where a quota freezes runnable threads - "
+            "here no quota binds and throttled periods stay "
+            "near zero. The team must not switch the whole "
+            "cluster to single-numa-node overnight, which "
+            "would turn fragmentation into admission "
+            "failures for ordinary device and Guaranteed "
+            "pods the scheduler placed without NUMA "
+            "knowledge, nor just set "
+            "--topology-manager-scope=pod while best-effort "
+            "still admits a misaligned pod, nor add "
+            "replicas or raise limits into the fragmentation, "
+            "nor hand-tune IRQ affinity pod by pod; instead "
+            "keep alignment on a tainted dual-socket pool "
+            "for workloads that need it, run that pool with "
+            "--topology-manager-policy=single-numa-node and "
+            "scope pod so main container, sidecar and "
+            "device share one NUMA node or the pod is "
+            "refused admission and rescheduled, pair it "
+            "with CPU Manager static and Memory Manager "
+            "static plus per-NUMA reserved memory, cap how "
+            "many aligned pods each NUMA node carries so "
+            "fragmentation cannot strand a replica, drain "
+            "nodes and clear the cpu_manager_state and "
+            "memory_manager_state checkpoints before "
+            "restarting kubelets with the new policies, and "
+            "alert on TopologyAffinityError admissions, "
+            "cpuset-versus-device NUMA mismatches and "
+            "remote NUMA access ratio. The primary acks in "
+            "4m, on time against the standard policy's 5m "
+            "window, then drains the misaligned replicas "
+            "onto the aligned pool while the impact grows "
+            "from best-effort admission on fragmented nodes, "
+            "to cross-NUMA DMA doubling p99 on the "
+            "misaligned replicas, to extra replicas "
+            "fragmenting the pool further behind green "
+            "dashboards. The fix is only real once a probe "
+            "in every region proves both halves - checkout's "
+            "cpuset.cpus, cpuset.mems and its virtual "
+            "function's PCI numa_node all name the same "
+            "NUMA node and p99 is normal under load, while "
+            "a synthetic pod that could only get CPUs on "
+            "one node and a virtual function on the other "
+            "is refused admission with TopologyAffinityError "
+            "instead of running misaligned, and an ordinary "
+            "Burstable pod still runs on the general pool."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout's CPUs,
+        # memory and SR-IOV virtual function on one NUMA
+        # node at normal p99, and a pod that cannot align
+        # refused admission instead of running misaligned -
+        # 5m in us-east, 8m in us-west and 14m in eu-west,
+        # where the dual-socket pool is largest and the most
+        # virtual-function profiles have to be checked.
+        # The total is 27m, 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 14,
+        },
+        hints=(
+            "If exclusive-CPU replicas split into fast and "
+            "slow halves by placement with throttling near "
+            "zero, compare cpuset.cpus and cpuset.mems "
+            "against the SR-IOV virtual function's PCI "
+            "numa_node: CPUs and device on opposite NUMA "
+            "nodes under a best-effort Topology Manager is "
+            "silent misalignment, not a capacity problem.",
+            "Do not flip the whole cluster to "
+            "single-numa-node or add replicas into the "
+            "fragmentation; use a tainted aligned pool with "
+            "single-numa-node and scope pod, CPU and Memory "
+            "Manager static, per-NUMA reserved memory and a "
+            "cap on aligned pods per NUMA node.",
+            "Prove both halves per region - checkout's CPUs, "
+            "memory and virtual function share one NUMA node "
+            "at normal p99, while a pod that cannot align is "
+            "refused with TopologyAffinityError and a "
+            "Burstable pod still runs; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "Best-effort Topology Manager is enabled to align "
+            "checkout's exclusive CPUs, SR-IOV device and "
+            "memory, but it admits the pod even when no single "
+            "NUMA node can satisfy every hint",
+            "On fragmented nodes checkout runs with exclusive "
+            "CPUs on NUMA node 0 and its virtual function on "
+            "node 1, so packet DMA crosses the interconnect "
+            "and p99 roughly doubles while readiness, average "
+            "CPU and throttling stay green",
+            "Extra replicas fragment the remaining exclusive "
+            "CPUs and virtual functions further, more pods are "
+            "admitted misaligned, and latency follows "
+            "placement rather than traffic",
+        ),
+    ),
 }
 
 
