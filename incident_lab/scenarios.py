@@ -9132,6 +9132,168 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-ping-flood": Scenario(
+        name="http2-ping-flood",
+        service="checkout-edge",
+        title="Attackers flood the edge with HTTP/2 "
+              "PING frames it must acknowledge, and "
+              "unbounded control-frame work crowds "
+              "out legitimate checkouts while the "
+              "origin stays idle",
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections. PING is a connection-level "
+            "frame, sent on stream 0 with an 8-byte "
+            "opaque payload: a client sends one at a low "
+            "rate to measure round-trip time and prove "
+            "an idle connection is still alive, and the "
+            "receiver must answer promptly with a PING "
+            "carrying the ACK flag and the same payload. "
+            "A PING with the ACK flag set is itself that "
+            "answer and must never be answered in turn. "
+            "PING is not flow-controlled and needs no "
+            "stream, header block or request, so nothing "
+            "in the protocol paces it. The edge, though, "
+            "puts no budget on that mandatory work: no "
+            "per-connection or global PING rate limit, "
+            "no bound on queued PING ACKs, and control "
+            "frames are handled ahead of request frames "
+            "on the same workers. Attackers exploit "
+            "exactly that, opening a modest number of "
+            "connections and sending PING frames as "
+            "fast as they can while barely reading the "
+            "ACKs. Each tiny frame still costs a parse, "
+            "a queue entry and an ACK write, so edge "
+            "CPU saturates on control traffic, ACK "
+            "queues grow, and HEADERS and DATA for "
+            "legitimate multiplexed checkouts wait "
+            "behind work that carries no request at "
+            "all, until shoppers time out. Bandwidth "
+            "stays unremarkable, the origin is idle, "
+            "almost no complete request reaches it, "
+            "HTTP/1.1 clients are unaffected, and the "
+            "synthetic checkout still succeeds whenever "
+            "it lands on a worker the flood has not "
+            "reached. This is not "
+            "http2-continuation-flood, where one stream "
+            "stays open and the cost is unbounded "
+            "buffering of an unfinished header block — "
+            "here no header block is ever opened and "
+            "the cost is mandatory ACK work per frame; "
+            "it is not http2-rapid-reset-mitigation, "
+            "where attackers churn streams open and "
+            "shut with RST_STREAM and the cost is stream "
+            "turnover — here no stream is opened or "
+            "reset at all; and it is not "
+            "http2-flow-control-window-stall, where "
+            "DATA waits lawfully for flow-control "
+            "credit — PING is exempt from flow control, "
+            "which is why no window throttles the "
+            "flood. The team must not ignore PING or "
+            "stop acknowledging it, which breaks "
+            "round-trip measurement and liveness checks "
+            "and makes healthy clients declare the "
+            "connection dead, nor disable HTTP/2 or "
+            "force HTTP/1.1 and lose multiplexing for "
+            "every shopper, nor add workers or bandwidth "
+            "for the flood to fill, nor block by source "
+            "address while the sources rotate, nor rely "
+            "on a connection cap when a few connections "
+            "can saturate a worker; instead give PING "
+            "a budget — a per-connection token bucket "
+            "with a small allowance generous enough for "
+            "keepalive and round-trip probes, a global "
+            "control-frame budget, and a bounded queue "
+            "of pending ACKs — schedule control work "
+            "fairly against request frames so a flood "
+            "cannot starve HEADERS and DATA, close a "
+            "connection that keeps exceeding its budget "
+            "with GOAWAY ENHANCE_YOUR_CALM instead of "
+            "acknowledging without limit, and alert on "
+            "PING rate, pending ACK queue depth and "
+            "control-frame CPU share by connection. The "
+            "primary acks in 3m, on time against the "
+            "standard policy's 5m window, then ships "
+            "the budgets while the impact grows from an "
+            "edge that acknowledges PING without limit "
+            "to workers saturated on control frames to "
+            "legitimate checkouts timing out on every "
+            "edge node while the origin sits idle. The "
+            "fix is only real once a probe in every "
+            "region proves both halves — a PING flood "
+            "is cut off at its budget with the "
+            "connection closed, the ACK queue held "
+            "bounded and a legitimate checkout still "
+            "completing under the flood, while a "
+            "low-rate keepalive PING is still "
+            "acknowledged promptly with the same opaque "
+            "payload, a PING ACK elicits no response, "
+            "and an ordinary checkout is unaffected."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves — a PING flood cut
+        # off at its budget with the connection closed, the
+        # ACK queue bounded and a checkout completing under
+        # the flood, and a low-rate keepalive PING still
+        # acknowledged with the same payload while a PING
+        # ACK elicits no response — 4m in us-east, 7m in
+        # us-west and 11m in eu-west, where the edge fleet
+        # is largest and each node's budgets are re-proved.
+        # The total is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            "If edge CPU saturates while bandwidth is "
+            "modest, the origin is idle and almost no "
+            "request arrives, count frames by type: a "
+            "flood of connection-level PING frames, "
+            "each owed a prompt ACK and none of them "
+            "flow-controlled, can crowd HEADERS and "
+            "DATA off the workers without opening a "
+            "single stream.",
+            "Do not ignore PING or stop acknowledging "
+            "it, and do not add workers for the flood "
+            "to fill; give PING a per-connection and "
+            "global budget, bound the pending ACK "
+            "queue, schedule control work fairly "
+            "against request frames, and close "
+            "connections that keep exceeding the "
+            "budget with GOAWAY ENHANCE_YOUR_CALM.",
+            "Prove both halves per region — a flood "
+            "is cut off at its budget with the ACK "
+            "queue bounded and a checkout completing "
+            "under it, a low-rate keepalive PING is "
+            "acknowledged with the same payload, a "
+            "PING ACK gets no response and an "
+            "ordinary checkout is unaffected; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The edge acknowledges HTTP/2 PING frames "
+            "with no per-connection or global rate "
+            "budget, no bound on queued ACKs and "
+            "control frames handled ahead of request "
+            "frames",
+            "Attackers send PING frames as fast as a "
+            "modest number of connections allows and "
+            "barely read the ACKs, so edge workers "
+            "saturate parsing and acknowledging "
+            "control traffic while ACK queues grow",
+            "Legitimate multiplexed checkouts wait "
+            "behind control-frame work and time out "
+            "on every edge node while bandwidth stays "
+            "modest, the origin sits idle and "
+            "HTTP/1.1 clients are unaffected",
+        ),
+    ),
+
 }
 
 
