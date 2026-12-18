@@ -10731,6 +10731,140 @@ SCENARIOS = {
         ),
     ),
 
+
+    "kubernetes-cpu-throttling-cfs-quota": Scenario(
+        name="kubernetes-cpu-throttling-cfs-quota",
+        service="checkout-platform",
+        title=(
+            "A cost rollout cuts checkout's CPU limit to 500m from "
+            "average usage, so its multithreaded pods exhaust the "
+            "50ms CFS quota early in every 100ms period and stall "
+            "throttled while node and average CPU look idle"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs twelve replicas on Kubernetes with a 500m "
+            "CPU request and, until now, a 2000m CPU limit, and its "
+            "measured average CPU use is only about 300m per pod. A "
+            "CPU request is a scheduling and autoscaling input, but a "
+            "CPU limit is enforced by the kernel's CFS bandwidth "
+            "control as a quota per period: 500m means 50ms of CPU "
+            "time in every 100ms period, shared by every thread in "
+            "the container. A cost and fairness rollout, reasoning "
+            "from that 300m average, cuts the limit from 2000m to "
+            "500m so request equals limit. Checkout is not "
+            "single-threaded, though: sixteen worker threads plus "
+            "TLS, JSON encoding and garbage collection run in "
+            "parallel, and at sale peak a burst of checkouts wakes "
+            "many of them at once. Five threads running flat out burn "
+            "the whole 50ms quota in about 10ms of wall time, after "
+            "which the kernel throttles the entire container - every "
+            "thread frozen, however urgent - until the next 100ms "
+            "period begins. So average CPU still reads near 300m, "
+            "well under the limit, the nodes sit half idle, no pod "
+            "restarts and nothing is OOMKilled, yet p99 checkout "
+            "latency jumps past 400ms in a sawtooth of stalls, "
+            "shoppers time out and retry, and the retries arrive as "
+            "fresh bursts that exhaust the next period's quota even "
+            "earlier. Steady-state load tests and the CPU-utilisation "
+            "dashboard both stay green because neither shows the "
+            "within-period shape; only "
+            "container_cpu_cfs_throttled_periods_total climbing "
+            "against container_cpu_cfs_periods_total, and throttled "
+            "seconds accumulating, name the mechanism. This is not "
+            "kubernetes-oomkill-memory-limit, where a memory limit is "
+            "a hard ceiling and crossing it kills the process with "
+            "exit code 137 - here nothing dies and the CPU cap only "
+            "ever delays; it is not kubernetes-hpa-flapping, where "
+            "the replica count oscillates - here the count is steady "
+            "and each pod stalls in place; and it is not "
+            "kubernetes-vpa-hpa-conflict, where two autoscalers fight "
+            "over the request that denominates utilisation - here no "
+            "autoscaler moves and the limit's quota is the whole "
+            "story. The team must not raise only the request, which "
+            "changes scheduling and the HPA denominator but not the "
+            "quota by a millisecond, nor just add replicas, which "
+            "leaves every pod throttling on its own bursts at higher "
+            "cost, nor strip the limit with no guardrail and let a "
+            "runaway pod starve its neighbours; instead raise the "
+            "limit back above the measured burst need with headroom "
+            "(toward the old 2000m, not infinity), keep the request "
+            "near typical usage, size the runtime's thread pool to "
+            "the quota it actually has, alert on throttled-period "
+            "ratio rather than average utilisation, and load-test "
+            "with bursty, parallel traffic instead of a steady "
+            "stream. The primary acks in 4m, on time against the "
+            "standard policy's 5m window, then raises the limit and "
+            "right-sizes the thread pool while the impact grows from "
+            "a 500m limit set from average usage to pods frozen for "
+            "most of every period to retries deepening each burst. "
+            "The fix is only real once a probe in every region proves "
+            "both halves - bursty sale-peak load completes checkouts "
+            "at normal p99 with the throttled-period ratio near zero, "
+            "while a synthetic CPU hog in the same container is still "
+            "capped at the raised limit, so the fairness bound the "
+            "limit exists for still holds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=26,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - bursty sale-peak
+        # load at normal p99 with throttled periods near
+        # zero, and a synthetic CPU hog still capped at the
+        # raised limit - 5m in us-east, 8m in us-west and
+        # 12m in eu-west, where the sale-peak burst profile
+        # is largest and the throttling ratio takes longest
+        # to prove flat.
+        # The total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            (
+            "If p99 latency sawtooths while average CPU sits well "
+            "under the limit and nodes are idle, check throttling, "
+            "not utilisation: "
+            "container_cpu_cfs_throttled_periods_total against "
+            "periods total. A 500m limit is 50ms of CPU per 100ms "
+            "period for all threads combined."
+        ),
+            (
+            "Do not raise only the request or just add replicas; "
+            "raise the limit above the measured burst need with "
+            "headroom, keep the request near typical usage, and size "
+            "the thread pool to the quota."
+        ),
+            (
+            "Prove both halves per region - bursty sale-peak load at "
+            "normal p99 with throttled periods near zero, while a "
+            "synthetic CPU hog is still capped at the raised limit; "
+            "eu-west is slowest."
+        ),
+        ),
+        impact_stages=(
+            (
+            "A cost rollout cuts checkout's CPU limit from 2000m to "
+            "500m from its 300m average usage, turning the limit into "
+            "a 50ms CFS quota in every 100ms period"
+        ),
+            (
+            "At sale peak sixteen worker threads burn the quota in "
+            "about 10ms and the kernel throttles every thread for the "
+            "rest of the period, so p99 latency passes 400ms while "
+            "average CPU and the nodes look idle"
+        ),
+            (
+            "Shoppers time out and retry, the retries land as fresh "
+            "bursts that exhaust each period's quota earlier, and "
+            "checkout stalls in a sawtooth no utilisation dashboard "
+            "explains"
+        ),
+        ),
+    ),
+
 }
 
 
