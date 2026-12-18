@@ -10309,6 +10309,165 @@ SCENARIOS = {
         ),
     ),
 
+
+    "http2-hpack-dynamic-table-eviction": Scenario(
+        name="http2-hpack-dynamic-table-eviction",
+        service="checkout-edge",
+        title=(
+            "A unique per-request tracing header is sent with "
+            "HPACK incremental indexing, so each insertion "
+            "evicts nearly the whole 4KB dynamic table and "
+            "stable checkout headers are re-sent in full on "
+            "every stream"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections and re-encodes requests to the origin "
+            "over long-lived pooled HTTP/2 connections, where "
+            "HPACK header compression is supposed to make "
+            "repeated headers nearly free: the first request on "
+            "a connection inserts stable fields such as "
+            ":authority, cookie, user-agent and accept-language "
+            "into the dynamic table, and later streams on the "
+            "same connection reference them by index in a few "
+            "bytes. An observability rollout then adds an "
+            "x-checkout-context header to every origin request "
+            "- roughly 3.5KB of JSON carrying experiment "
+            "assignments, cart features and trace baggage, "
+            "unique to that one request - and the encoder "
+            "library is left at its index-everything default, "
+            "so the header goes out as a literal with "
+            "incremental indexing. But the origin advertised "
+            "the default SETTINGS_HEADER_TABLE_SIZE of 4096 "
+            "octets, and an HPACK entry costs name plus value "
+            "plus 32 octets, so inserting one 3.5KB context "
+            "entry evicts oldest entries until it fits - which "
+            "is nearly the whole table, including the cookie "
+            "and :authority inserted moments earlier in the "
+            "same header block. The next stream on the "
+            "connection therefore finds none of its stable "
+            "headers indexed and sends them all as literals "
+            "again, then its own unique context header is "
+            "inserted and evicts them again, so the table "
+            "thrashes on every request and compression never "
+            "amortises: header bytes per request jump from a "
+            "couple of hundred to over 4KB, HEADERS frames "
+            "spill into CONTINUATION frames, edge and origin "
+            "burn CPU encoding, decoding and evicting, and "
+            "shoppers with large cookies cross the origin's "
+            "header-list limit and get stream resets while the "
+            "origin's handlers, the network and HTTP/1.1 "
+            "clients all look healthy. Nothing is out of spec - "
+            "eviction is exactly what HPACK defines - which is "
+            "why dashboards blame payload size instead of "
+            "indexing policy. This is not http2-continuation- "
+            "flood, where an attacker sends CONTINUATION frames "
+            "that never set END_HEADERS - here legitimate "
+            "clients finish every header block, it is just "
+            "enormous every time; it is not http2-flow-control- "
+            "window-stall, because HEADERS frames are not flow- "
+            "controlled and no window is exhausted; and it is "
+            "not http2-max-concurrent-streams-churn, where the "
+            "stream count is the weapon - here ordinary stream "
+            "counts carry pathological header blocks. The team "
+            "must not simply raise SETTINGS_HEADER_TABLE_SIZE "
+            "until the thrashing stops, because a bigger table "
+            "only delays eviction, costs decoder memory on "
+            "every connection and widens the HPACK memory- "
+            "exhaustion surface, nor disable HPACK or HTTP/2 "
+            "entirely and lose compression for the headers that "
+            "benefit, nor drop tracing or the cookie to make "
+            "room; instead send volatile per-request headers as "
+            "literals without indexing (never-indexed where the "
+            "value is sensitive), index only an allowlist of "
+            "stable fields, shrink the context header to "
+            "identifiers the origin can resolve rather than a "
+            "JSON blob, cap total header size at the edge, and "
+            "alert on dynamic table evictions per request, "
+            "indexed-field hit rate and header bytes per "
+            "request so a future header cannot silently "
+            "reintroduce the thrash. The primary acks in 4m, on "
+            "time against the standard policy's 5m window, then "
+            "fixes the indexing policy while the impact grows "
+            "from a unique context header evicting the table to "
+            "stable headers re-sent in full on every stream to "
+            "large-cookie shoppers reset at the origin's "
+            "header-list limit. The fix is only real once a "
+            "probe in every region proves both halves - "
+            "repeated requests on one connection reference the "
+            "stable headers by index with the context header "
+            "present but never indexed and header bytes back "
+            "near the indexed baseline, while a genuinely "
+            "oversized header list is still refused."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=26,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - repeated streams
+        # on one connection referencing stable headers by
+        # index with the context header present but never
+        # indexed, and a genuinely oversized header list
+        # still refused - 5m in us-east, 8m in us-west and
+        # 12m in eu-west, where the edge fleet is largest
+        # and each pool's encoder policy is re-audited.
+        # The total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            (
+            "If header bytes per request jump after an "
+            "observability rollout while handlers and bandwidth "
+            "look fine, check what the encoder indexes: a "
+            "unique multi-KB header sent with incremental "
+            "indexing evicts nearly the whole 4096-octet HPACK "
+            "dynamic table on every request, so stable headers "
+            "are never reused."
+        ),
+            (
+            "Do not just raise SETTINGS_HEADER_TABLE_SIZE, "
+            "disable HPACK, or drop tracing; send per-request "
+            "headers without indexing, index only stable "
+            "fields, shrink the context header to identifiers, "
+            "and alert on evictions and indexed-field hit rate."
+        ),
+            (
+            "Prove both halves per region - repeated streams on "
+            "one connection reference stable headers by index "
+            "with the context header present but unindexed, "
+            "while a genuinely oversized header list is still "
+            "refused; eu-west is slowest."
+        ),
+        ),
+        impact_stages=(
+            (
+            "An observability rollout adds a unique roughly "
+            "3.5KB x-checkout-context header to every origin "
+            "request and the encoder indexes it incrementally, "
+            "so each insertion evicts nearly the whole "
+            "4096-octet HPACK dynamic table"
+        ),
+            (
+            "Stable headers such as :authority and cookie are "
+            "evicted before the next stream can reference them, "
+            "so every request re-sends them as literals and "
+            "header bytes per request jump from a couple of "
+            "hundred to over 4KB"
+        ),
+            (
+            "HEADERS spill into CONTINUATION frames, edge and "
+            "origin burn CPU on encode, decode and eviction "
+            "churn, and shoppers with large cookies cross the "
+            "origin header-list limit and get stream resets "
+            "while HTTP/1.1 stays healthy"
+        ),
+        ),
+    ),
+
 }
 
 
