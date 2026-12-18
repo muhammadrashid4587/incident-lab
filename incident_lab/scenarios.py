@@ -9994,6 +9994,152 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-goaway-last-stream-id": Scenario(
+        name="http2-goaway-last-stream-id",
+        service="checkout-edge",
+        title=(
+            "Checkout's edge drains connections for a deploy "
+            "with GOAWAY last-stream-id 0 after already "
+            "processing checkout POSTs, so clients correctly "
+            "retry requests the server already ran and "
+            "shoppers are charged twice"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections, and GOAWAY is how an endpoint tells "
+            "a peer it is going away: its last-stream-id is "
+            "the highest stream identifier the sender "
+            "processed or will process, so streams above it "
+            "were not processed and may be retried safely on "
+            "a new connection, even non-idempotent ones, "
+            "while streams at or below it may already have "
+            "run and must not be retried blindly. A new "
+            "connection-draining path for rolling deploys "
+            "initialises that field to 0 and never updates it "
+            "from the streams actually dispatched to the "
+            "origin, so every draining node announces "
+            "last-stream-id 0 - in effect, 'I processed "
+            "nothing' - while checkout POSTs on streams 37 "
+            "and 41 have already created orders and taken "
+            "payment and their responses have not reached "
+            "the client. The connection closes, the client "
+            "or its proxy does exactly what the protocol "
+            "allows, treats every stream above 0 as "
+            "unprocessed, and retries the POST on a fresh "
+            "connection, and because checkout enforces no "
+            "idempotency key the retry creates a second "
+            "order and a second charge. Duplicate orders "
+            "spike in step with each deploy wave, error "
+            "rates stay low, every duplicate pair splits "
+            "across a draining node and a fresh one, and the "
+            "GOAWAY frames in the edge logs all read zero "
+            "beside request logs full of high stream ids. "
+            "This is not http2-rapid-reset-mitigation, where "
+            "an attacker churns streams with resets - here "
+            "no attacker is involved and the server's own "
+            "drain lies about what it ran; it is not "
+            "tls-early-data-replay, where captured 0-RTT "
+            "data is replayed at the TLS layer - here each "
+            "retry is a fresh, legitimate request the "
+            "client was told was safe; and it is not "
+            "http2-max-concurrent-streams-churn, where the "
+            "stream table is pinned at its cap - here "
+            "concurrency is ordinary and the harm is the "
+            "processing boundary being misreported. The "
+            "team must not stop draining and kill "
+            "connections outright, which leaves every "
+            "in-flight request in an unknown state, nor "
+            "send last-stream-id 2^31-1 on the final GOAWAY "
+            "and claim everything was processed, which "
+            "silently drops requests that never ran, nor "
+            "disable HTTP/2 or tell clients never to retry, "
+            "which breaks the safe-retry contract GOAWAY "
+            "exists to provide, nor refund duplicates by "
+            "hand while each deploy wave makes more; "
+            "instead track the highest stream id actually "
+            "dispatched per connection and put that value "
+            "in the final GOAWAY, use the two-step graceful "
+            "shutdown - a first GOAWAY with the maximum id "
+            "to stop new streams, a wait of about a round "
+            "trip, then a second GOAWAY with the real last "
+            "processed id - never dispatch a stream above "
+            "the id the final GOAWAY announces, enforce an "
+            "idempotency key on checkout POSTs as defence "
+            "in depth, reconcile and refund the duplicates "
+            "already made, and alert on GOAWAY "
+            "last-stream-id values that disagree with the "
+            "streams a connection dispatched and on "
+            "duplicate-order rate during deploys. The "
+            "primary acks in 2m, on time against the "
+            "standard policy's 5m window, then fixes the "
+            "drain while the impact grows from draining "
+            "nodes announcing last-stream-id 0 to clients "
+            "retrying POSTs the origin already ran to "
+            "shoppers holding duplicate orders and double "
+            "charges from every deploy wave. The fix is "
+            "only real once a probe in every region proves "
+            "both halves - a connection drained mid-checkout "
+            "announces the real last processed stream id "
+            "and the shopper ends with exactly one order, "
+            "while a stream above that id is still retried "
+            "safely on a new connection and completes "
+            "exactly once."
+        ),
+        ack_delay_min=(2,),
+        mitigate_delay_min=22,
+        resolve_delay_min=14,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a connection
+        # drained mid-checkout announcing the real last
+        # processed stream id with exactly one order
+        # resulting, and a stream above that id still
+        # retrying safely on a new connection and completing
+        # exactly once - 4m in us-east, 7m in us-west and
+        # 11m in eu-west, where the edge fleet is largest
+        # and each node's drain path is re-proved. The total
+        # is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            "If duplicate orders spike in step with deploy "
+            "waves, read the GOAWAY frames before blaming "
+            "client retries: last-stream-id 0 beside "
+            "dispatched high stream ids tells clients "
+            "nothing was processed, so retrying a checkout "
+            "POST that already ran is protocol-correct.",
+            "Do not kill connections outright, claim the "
+            "maximum stream id on the final GOAWAY, or ban "
+            "retries; track the highest dispatched stream "
+            "id per connection, drain in two GOAWAY steps, "
+            "never dispatch above the announced id, and "
+            "enforce checkout idempotency keys.",
+            "Prove both halves per region - a connection "
+            "drained mid-checkout announces the real last "
+            "processed id and yields exactly one order, "
+            "while a stream above that id retries safely "
+            "and completes exactly once; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "A rolling deploy drains checkout's edge nodes, "
+            "and the new drain path sends GOAWAY with "
+            "last-stream-id 0 on every connection regardless "
+            "of the streams already dispatched",
+            "Clients and proxies treat every stream above 0 "
+            "as unprocessed, as the protocol allows, and "
+            "retry checkout POSTs the origin already ran on "
+            "fresh connections",
+            "Shoppers hold duplicate orders and double "
+            "charges from every deploy wave while error "
+            "rates stay low and each duplicate pair splits "
+            "across a draining node and a fresh one",
+        ),
+    ),
+
 }
 
 
