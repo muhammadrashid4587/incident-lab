@@ -11002,6 +11002,167 @@ SCENARIOS = {
         ),
     ),
 
+
+    "kubernetes-cpu-manager-static-policy": Scenario(
+        name="kubernetes-cpu-manager-static-policy",
+        service="checkout-platform",
+        title=(
+            "A kubelet CPU Manager static-policy rollout pins "
+            "Guaranteed batch pods to exclusive CPUs and shrinks "
+            "the shared pool, while Burstable checkout - the "
+            "workload it was meant to pin - stays in that pool "
+            "and contends for what is left"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs twelve replicas on 16-vCPU nodes and "
+            "suffers p99 jitter whenever batch work lands beside "
+            "it, so the platform team enables the kubelet CPU "
+            "Manager static policy (--cpu-manager-policy=static, "
+            "--reserved-cpus=0-1 for kubelet and system work) "
+            "expecting checkout to be pinned to exclusive CPUs. "
+            "Static policy only grants exclusive CPUs to a "
+            "container in a Guaranteed QoS pod whose CPU request "
+            "is a whole number - every container in the pod, "
+            "sidecars included, must set CPU and memory requests "
+            "equal to their limits for Guaranteed, and the "
+            "container to be pinned must request an integer "
+            "number of CPUs. Checkout meets none of that: its "
+            "main container requests 1500m CPU with a 3000m "
+            "limit and 1Gi memory with a 2Gi limit, and its "
+            "logging sidecar requests 200m with a 500m limit, "
+            "so the pod is Burstable and fractional, and it "
+            "stays in the shared CPU pool exactly as before - "
+            "enabling the policy pins nothing the team cares "
+            "about. What it does pin is the batch fleet: "
+            "recommendation and image-resize pods happen to set "
+            "CPU request and limit both to 4 and memory request "
+            "equal to limit, so they are Guaranteed with integer "
+            "requests and each claims four exclusive CPUs. "
+            "Exclusive CPUs are removed from the shared pool, so "
+            "with two CPUs reserved and two batch pods on a node "
+            "the shared pool checkout and every other Burstable "
+            "and BestEffort pod must run in shrinks from fourteen "
+            "CPUs to six, while the scheduler's accounting is "
+            "unchanged - requests and allocatable look the same, "
+            "so checkout replicas and batch pods keep scheduling "
+            "onto nodes whose usable shared pool has quietly "
+            "halved. Checkout threads now queue and migrate "
+            "inside six CPUs shared with every sidecar and "
+            "daemonset on the node, p99 latency jitters and "
+            "checkouts time out, yet average CPU per pod is "
+            "unchanged, CFS throttling is flat because no quota "
+            "is the binding constraint, nothing is OOMKilled, "
+            "preempted or Pending, and every replica stays Ready "
+            "- only the cpuset in /proc/self/status or "
+            "cpuset.cpus, the kubelet cpu_manager_state "
+            "checkpoint, and each pod's QoS class show that "
+            "checkout was never pinned and the pool it shares "
+            "shrank. Shopper retries and the HPA then add "
+            "replicas onto the same nodes, since the scheduler "
+            "still sees request capacity, and the extra Burstable "
+            "pods contend for the same six shared CPUs. This is "
+            "not kubernetes-cpu-throttling-cfs-quota, where a "
+            "limit's quota freezes every thread for part of each "
+            "period - here no quota binds and the runnable "
+            "threads simply have too few CPUs they are allowed "
+            "to run on; it is not "
+            "kubernetes-priority-preemption, where pending pods "
+            "evict running ones - here nothing is evicted or "
+            "Pending and every pod runs, just on a smaller pool "
+            "than anyone modelled; and it is not "
+            "kubernetes-topology-spread-skew, where replacements "
+            "cannot schedule - here scheduling succeeds and that "
+            "is part of the problem. The team must not just "
+            "round checkout's request up to 2000m while leaving "
+            "request below limit or the sidecar unequal, which "
+            "keeps the pod Burstable and still unpinned, nor "
+            "raise limits or add replicas into the shrunken "
+            "pool, nor edit the kubelet flags in place and "
+            "restart pods expecting assignments to change - "
+            "changing CPU Manager policy or reserved CPUs means "
+            "draining the node, removing the cpu_manager_state "
+            "checkpoint and restarting the kubelet, rolled node "
+            "by node. Instead decide which workloads actually "
+            "need pinning, keep static policy only on a tainted "
+            "node pool for them, make checkout genuinely "
+            "eligible there (main container CPU request and "
+            "limit both 2 and memory request equal to limit, "
+            "sidecar requests equal to limits so the pod is "
+            "Guaranteed), keep batch on the general pool, cap "
+            "how much of a node exclusive assignments may claim, "
+            "and alert on shared-pool size, exclusive CPUs "
+            "assigned per node and eligible pods that received "
+            "no assignment. The primary acks in 4m, on time "
+            "against the standard policy's 5m window, then "
+            "moves batch off the static pool and rolls checkout "
+            "onto it in eligible form while the impact grows "
+            "from a policy that pins nothing it was meant to, to "
+            "Guaranteed batch pods shrinking the shared pool, to "
+            "retries and extra replicas contending for the CPUs "
+            "that remain. The fix is only real once a probe in "
+            "every region proves both halves - checkout's main "
+            "container runs only on its assigned exclusive CPUs, "
+            "cpuset matching cpu_manager_state, at normal p99 "
+            "under batch load, while a Burstable test pod stays "
+            "confined to the shared pool and cannot run on "
+            "exclusive or reserved CPUs, so the isolation the "
+            "policy exists for still holds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=27,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout's main
+        # container confined to its assigned exclusive CPUs at
+        # normal p99 under batch load, and a Burstable test pod
+        # confined to the shared pool, off exclusive and
+        # reserved CPUs - 5m in us-east, 9m in us-west and
+        # 13m in eu-west, where the static pool is largest and
+        # the most nodes must be checked for stale
+        # cpu_manager_state assignments.
+        # The total is 27m, 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            "If p99 jitters after a CPU Manager rollout while "
+            "average CPU, throttling and replica health stay "
+            "green, check eligibility and cpusets, not usage: "
+            "static policy pins only Guaranteed pods with "
+            "integer CPU requests, so read each pod's QoS class, "
+            "cpuset.cpus and the kubelet cpu_manager_state.",
+            "Do not just round the request up or add replicas; "
+            "make every container's requests equal its limits "
+            "with an integer CPU request for the pinned "
+            "container, keep static policy on a tainted pool, "
+            "and remember policy changes need a drain, a "
+            "removed cpu_manager_state checkpoint and a kubelet "
+            "restart.",
+            "Prove both halves per region - checkout confined "
+            "to its assigned exclusive CPUs at normal p99 under "
+            "batch load, while a Burstable test pod stays in "
+            "the shared pool off exclusive and reserved CPUs; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The kubelet CPU Manager static policy is enabled "
+            "to pin checkout, but checkout is Burstable with a "
+            "1500m request under a 3000m limit, so it stays in "
+            "the shared CPU pool unpinned",
+            "Guaranteed batch pods with integer 4-CPU requests "
+            "claim exclusive CPUs that leave the shared pool, "
+            "shrinking it from fourteen CPUs to six on a "
+            "16-vCPU node while scheduler accounting is "
+            "unchanged",
+            "Checkout threads queue inside the shrunken shared "
+            "pool, shoppers retry, and the HPA adds replicas "
+            "onto the same nodes to contend for the same six "
+            "CPUs while every dashboard but cpuset stays green",
+        ),
+    ),
 }
 
 
