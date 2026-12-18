@@ -10140,6 +10140,175 @@ SCENARIOS = {
         ),
     ),
 
+
+    "kubernetes-priority-preemption": Scenario(
+        name="kubernetes-priority-preemption",
+        service="checkout-platform",
+        title=(
+            "A platform PriorityClass marked globalDefault "
+            "gives every pod without an explicit class a "
+            "priority above checkout, so pending batch jobs "
+            "preempt checkout replicas to schedule and the "
+            "replacements cannot preempt them back"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs twelve replicas on Kubernetes with "
+            "an explicit priorityClassName, checkout-critical, "
+            "worth 10000, and a PodDisruptionBudget keeping "
+            "most replicas available through voluntary "
+            "disruptions. The platform team then creates a "
+            "new PriorityClass, platform-critical, worth "
+            "100000, for platform daemons that omit a class, "
+            "and marks it globalDefault: true, intending it "
+            "as a convenience for their own namespace. But "
+            "globalDefault is cluster-wide, not per "
+            "namespace: every pod created without a "
+            "priorityClassName, in any namespace, inherits "
+            "platform-critical and its priority of 100000 - "
+            "including recommendation backfills, preview "
+            "environments and cron batch jobs that never "
+            "asked for a class at all, and whose effective "
+            "priority now sits far above checkout's 10000. "
+            "Nothing breaks while the cluster has spare "
+            "capacity. During a sale, with the nodes full, "
+            "a wave of backfill jobs is submitted and their "
+            "pods stay Pending for want of room, so the "
+            "scheduler does exactly what priority and "
+            "preemption tell it to do: it preempts "
+            "lower-priority pods on a node to make room, "
+            "and the lower-priority pods it can remove are "
+            "checkout replicas at 10000. The "
+            "PodDisruptionBudget does not stop this, "
+            "because preemption is an involuntary "
+            "disruption, not a voluntary eviction through "
+            "the eviction API the budget governs. Checkout "
+            "replacements are created at 10000 and cannot "
+            "preempt the batch pods now running at 100000, "
+            "so they stay Pending, the next batch wave "
+            "preempts more replicas, and checkout shrinks "
+            "toward the budget floor and below it while "
+            "batch work starts promptly, no deploy has "
+            "happened, the HPA's desired count is right, "
+            "and the only explanation in the events is "
+            "Preempted beside the missing replicas. This "
+            "is not kubernetes-pdb-stuck-drain, where a "
+            "PodDisruptionBudget blocks voluntary evictions "
+            "and pods never leave - here the budget is "
+            "bypassed entirely and pods leave too easily; "
+            "it is not kubernetes-topology-spread-skew, "
+            "where replacements cannot land because a "
+            "spread constraint refuses every placement - "
+            "here placement rules are fine and the "
+            "replacements simply lose on priority; and it "
+            "is not kubernetes-hpa-flapping or "
+            "kubernetes-vpa-hpa-conflict, where the desired "
+            "replica count itself is wrong - here twelve "
+            "is right and the scheduler is faithfully "
+            "enforcing a priority nobody meant to grant. "
+            "The team must not raise checkout into a "
+            "priority arms race above the system classes, "
+            "nor delete the PodDisruptionBudget that never "
+            "caused this, nor disable preemption or stop "
+            "the scheduler and lose the mechanism that "
+            "protects genuinely critical pods, nor just "
+            "delete the running batch pods while their "
+            "controllers recreate them still inheriting "
+            "100000; instead remove globalDefault from "
+            "platform-critical so pods without a class "
+            "fall back to the ordinary default priority, "
+            "give batch workloads an explicit low "
+            "PriorityClass with preemptionPolicy: Never so "
+            "they wait rather than preempt but can still "
+            "be preempted, recreate the already-running "
+            "batch pods because a pod's priority is "
+            "stamped at creation and editing or deleting "
+            "the class does not change existing pods, keep "
+            "checkout's explicit class, restrict who may "
+            "create PriorityClasses or set globalDefault "
+            "through admission policy and RBAC, since the "
+            "resource is cluster-scoped, bound batch with "
+            "namespace quotas and keep capacity headroom, "
+            "and alert on Preempted events, on pods whose "
+            "effective priority exceeds their namespace's "
+            "ceiling, and on checkout ready replicas "
+            "falling without a deploy. The primary acks "
+            "in 3m, on time against the standard policy's "
+            "5m window, then fixes the class while the "
+            "impact grows from a globalDefault class "
+            "silently outranking checkout to pending batch "
+            "jobs preempting checkout replicas to checkout "
+            "shrinking below its disruption budget while "
+            "batch work starts on time. The fix is only "
+            "real once a probe in every region proves "
+            "both halves - on a capacity-constrained node "
+            "a pending batch pod waits without preempting "
+            "checkout and a pod with no class gets the "
+            "ordinary default priority, while a pending "
+            "checkout-critical pod can still preempt a "
+            "running batch pod when it genuinely needs "
+            "the room."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=12,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a pending batch
+        # pod waiting on a full node without preempting
+        # checkout, with a classless pod getting the ordinary
+        # default priority, and a pending checkout-critical
+        # pod still preempting a running batch pod when it
+        # needs the room - 6m in us-east, 8m in us-west and
+        # 13m in eu-west, where the fleet is largest and
+        # each cluster's PriorityClasses and effective pod
+        # priorities are re-audited namespace by namespace.
+        # The total is 27m, 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            "If checkout replicas vanish without a deploy "
+            "while batch jobs start on full nodes, read the "
+            "events for Preempted and compare effective pod "
+            "priorities before blaming the HPA: a "
+            "globalDefault PriorityClass is cluster-wide, "
+            "so classless batch pods may outrank checkout "
+            "and the disruption budget cannot stop "
+            "preemption.",
+            "Do not start a priority arms race, delete the "
+            "disruption budget, or just delete batch pods "
+            "their controllers will recreate at the same "
+            "inherited priority; remove globalDefault, put "
+            "batch on an explicit low class with "
+            "preemptionPolicy: Never, recreate the running "
+            "batch pods, and gate PriorityClass creation.",
+            "Prove both halves per region - a pending batch "
+            "pod waits on a full node without preempting "
+            "checkout and a classless pod gets the default "
+            "priority, while a pending checkout-critical "
+            "pod still preempts a running batch pod; "
+            "eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A platform PriorityClass worth 100000 is marked "
+            "globalDefault, so every pod created without a "
+            "priorityClassName - batch, preview and cron "
+            "work included - silently inherits a priority "
+            "far above checkout's explicit 10000",
+            "On full nodes during a sale, pending batch jobs "
+            "preempt lower-priority checkout replicas to "
+            "schedule, and the PodDisruptionBudget cannot "
+            "stop an involuntary preemption",
+            "Checkout replacements at 10000 cannot preempt "
+            "the batch pods running at 100000 and stay "
+            "Pending, so checkout shrinks below its "
+            "disruption budget while batch work starts "
+            "promptly and shoppers time out",
+        ),
+    ),
+
 }
 
 
