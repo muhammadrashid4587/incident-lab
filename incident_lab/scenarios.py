@@ -9294,6 +9294,131 @@ SCENARIOS = {
         ),
     ),
 
+
+    "kubernetes-hpa-flapping": Scenario(
+        name="kubernetes-hpa-flapping",
+        service="checkout-platform",
+        title=(
+            "The checkout HPA loses its scale-down stabilization and "
+            "the replica count saws up and down, terminating pods "
+            "mid-checkout at every trough while traffic is flat"
+        ),
+        severity="critical",
+        description=(
+            "Checkout runs on Kubernetes behind a "
+            "HorizontalPodAutoscaler that targets 60% average CPU "
+            "utilization: every sync period it compares the pods' "
+            "measured CPU against their CPU requests, computes a "
+            "desired replica count from the ratio, and scales the "
+            "deployment toward it, with a scale-down stabilization "
+            "window (five minutes by default) that remembers the "
+            "highest recommendation in the window so a brief dip cannot "
+            "shed pods the next spike needs, and a tolerance band so "
+            "small wobbles around the target change nothing. A platform "
+            "tuning rollout meant to make checkout scale faster removes "
+            "both dampers: it sets the scale-down and scale-up "
+            "stabilization windows to zero, allows 100% of replicas to "
+            "be removed in a 15-second policy period, and checkout's "
+            "traffic is bursty enough, and its new pods slow enough to "
+            "warm caches and pass readiness, that the loop now "
+            "oscillates instead of settling. A burst pushes average CPU "
+            "over target and the HPA scales up; the new pods arrive "
+            "after the burst, dilute the average far below target, and "
+            "with no stabilization window the HPA immediately scales "
+            "back down, terminating pods that are still draining "
+            "checkout connections; the survivors inherit the load, "
+            "their CPU spikes, and the HPA scales up again, so the "
+            "replica count saws between its floor and several times "
+            "that every few minutes. Each trough drops in-flight "
+            "checkouts and queues requests on too few pods, each peak "
+            "churns image pulls, cache warm-up and connection pools, "
+            "node CPU and the metrics pipeline look busy, yet total "
+            "shopper traffic never changed, no deploy is rolling, the "
+            "pods that stay up are healthy, and the HPA's own events "
+            "read as it doing its job in both directions. This is not "
+            "runaway-autoscaler, where a hot loop makes every new pod "
+            "burn CPU and the fleet grows monotonically toward the node "
+            "ceiling - here the count oscillates around a sane mean and "
+            "the damage is the churn and the troughs; it is not "
+            "kubernetes-control-plane-outage, where the API servers are "
+            "down and scaling is frozen - here the control plane is up "
+            "and faithfully executing every recommendation; and it is "
+            "not deploy-regression, where new code is faulty - the same "
+            "image serves fine whenever the replica count holds still. "
+            "The team must not delete the HPA and pin replicas by hand, "
+            "which trades oscillation for no response to a real surge, "
+            "nor raise maxReplicas or add nodes for the peaks to fill, "
+            "nor lower the CPU target so the troughs sit higher while "
+            "the sawtooth keeps sawing, nor restart the metrics server "
+            "while its readings are accurate; instead restore the "
+            "damping - a scale-down stabilization window of several "
+            "minutes, a bounded scale-down rate per period, and the "
+            "default tolerance - keep scale-up fast, fix the CPU "
+            "requests if they understate steady-state use, and alert on "
+            "replica-count direction changes per hour and on "
+            "desired-versus-current churn, not just on replica count. "
+            "The primary acks in 4m, on time against the standard "
+            "policy's 5m window, then restores the stabilization while "
+            "the impact grows from a replica count that will not settle "
+            "to pods terminated mid-checkout at every trough to "
+            "shoppers timing out in waves synced to the sawtooth while "
+            "traffic itself is flat. The fix is only real once a probe "
+            "in every region proves both halves - under bursty load the "
+            "replica count settles and stays settled through a dip with "
+            "no pod terminated while draining, while a sustained "
+            "genuine surge still scales checkout up promptly and a "
+            "sustained lull still scales it down once the stabilization "
+            "window passes."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=13,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - bursty load
+        # settling with no pod terminated while draining,
+        # and a sustained surge still scaling up while a
+        # sustained lull still scales down after the
+        # stabilization window - 5m in us-east, 8m in
+        # us-west and 12m in eu-west, where the fleet is
+        # largest and each cluster's HPA is re-proved. The
+        # total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If the replica count oscillates while shopper traffic is "
+            "flat, read the HPA's behavior block before blaming the "
+            "metric: zero stabilization windows and an unbounded "
+            "scale-down rate let a burst's late-arriving pods dilute "
+            "average CPU and trigger an immediate scale-down, whose "
+            "survivors spike and trigger the next scale-up.",
+            "Do not delete the HPA or pin replicas by hand, and do not "
+            "raise maxReplicas for the peaks; restore a scale-down "
+            "stabilization window of several minutes and a bounded "
+            "scale-down rate, keep scale-up fast, and check the CPU "
+            "requests against steady-state use.",
+            "Prove both halves per region - bursty load settles with no "
+            "pod terminated while draining, a sustained surge still "
+            "scales up promptly and a sustained lull still scales down "
+            "after the window; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "A tuning rollout zeroes the checkout HPA's stabilization "
+            "windows and unbounds its scale-down rate, so nothing damps "
+            "the loop between bursty CPU readings and replica count",
+            "New pods arrive after each burst and dilute average CPU, "
+            "the HPA scales straight back down and terminates pods "
+            "still draining checkouts, and the survivors' CPU spike "
+            "scales it up again",
+            "The replica count saws every few minutes, shoppers time "
+            "out in waves at every trough and churn burns node capacity "
+            "at every peak, while total traffic is flat and the pods "
+            "that stay up are healthy",
+        ),
+    ),
+
 }
 
 
