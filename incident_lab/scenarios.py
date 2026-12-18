@@ -9419,6 +9419,157 @@ SCENARIOS = {
         ),
     ),
 
+    "http2-window-update-flood": Scenario(
+        name="http2-window-update-flood",
+        service="checkout-edge",
+        title=(
+            "Attackers flood the edge with one-byte HTTP/2 "
+            "WINDOW_UPDATE frames granting credit nobody needs, "
+            "saturating workers on flow-control accounting while "
+            "legitimate checkouts queue and the origin stays idle"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's edge terminates shoppers' HTTP/2 "
+            "connections, and HTTP/2 flow control is credit-based: "
+            "a sender may only send DATA while the stream window "
+            "and the connection window allow it, both starting at "
+            "65,535 bytes, and the receiver returns credit with "
+            "WINDOW_UPDATE frames - on stream 0 for the whole "
+            "connection or on a stream for that stream - each "
+            "carrying a 31-bit increment, so a client downloading "
+            "a large response sends WINDOW_UPDATEs as it consumes "
+            "DATA and the server may keep sending. A legitimate "
+            "client sends a handful of generous increments; "
+            "nothing paces them, because flow-control frames are "
+            "not themselves flow-controlled, and the edge puts no "
+            "budget on processing them: no per-connection or "
+            "global WINDOW_UPDATE rate limit, no accounting for "
+            "whether the credit is usable, and control frames "
+            "handled ahead of request frames. Attackers on a "
+            "modest number of connections open a few streams and "
+            "then send WINDOW_UPDATE frames with one-byte "
+            "increments as fast as the connection allows, "
+            "granting the edge credit to send response bytes "
+            "nobody is waiting for, on windows that are already "
+            "far larger than any pending response, stopping "
+            "short of the 2^31-1 ceiling whose overflow would be "
+            "a FLOW_CONTROL_ERROR. Every tiny frame costs a "
+            "parse, a window update under lock, a scheduler "
+            "wake-up check for writers that have nothing to "
+            "write, and bookkeeping, so edge CPU saturates on "
+            "flow-control accounting while bandwidth stays "
+            "modest, almost no DATA moves in either direction, "
+            "the origin sits idle, HTTP/1.1 clients are "
+            "unaffected, and HEADERS and DATA for legitimate "
+            "multiplexed checkouts wait behind control work that "
+            "carries no request until shoppers time out. This is "
+            "not http2-flow-control-window-stall, where the edge "
+            "stops returning credit and uploads lawfully stall "
+            "after the first window - here credit is returned "
+            "endlessly and uselessly and nothing is waiting for "
+            "it; it is not http2-ping-flood, where the cost is "
+            "the mandatory ACK each PING is owed - here no reply "
+            "is owed at all and the cost is window accounting "
+            "and scheduler churn per frame; and it is not "
+            "http2-rapid-reset-mitigation, where streams churn "
+            "open and shut - here the streams stay open and "
+            "quiet while only WINDOW_UPDATEs move. The team must "
+            "not ignore WINDOW_UPDATE or stop honouring credit, "
+            "which stalls every legitimate large download once "
+            "its initial window is spent, nor shrink the "
+            "initial window and call it a fix while the frame "
+            "rate is untouched, nor disable HTTP/2, nor add "
+            "workers for the flood to fill, nor block by source "
+            "address while the sources rotate; instead give "
+            "WINDOW_UPDATE a budget - a per-connection token "
+            "bucket generous enough for a client replenishing a "
+            "fast download, a global control-frame budget, and "
+            "cheap coalescing or discarding of increments that "
+            "arrive when the window already exceeds anything "
+            "pending - schedule control work fairly against "
+            "request frames, close a connection that keeps "
+            "exceeding its budget with GOAWAY "
+            "ENHANCE_YOUR_CALM, keep rejecting a zero increment "
+            "as PROTOCOL_ERROR and an overflowing window as "
+            "FLOW_CONTROL_ERROR, and alert on WINDOW_UPDATE "
+            "rate, useless-credit ratio and control-frame CPU "
+            "share by connection. The primary acks in 3m, on "
+            "time against the standard policy's 5m window, then "
+            "budgets the flood while the impact grows from an "
+            "edge that processes WINDOW_UPDATE without limit to "
+            "workers saturated on credit accounting to "
+            "legitimate checkouts timing out on every edge node "
+            "while the origin sits idle. The fix is only real "
+            "once a probe in every region proves both halves - "
+            "a one-byte WINDOW_UPDATE flood is cut off at its "
+            "budget with the connection closed and a legitimate "
+            "checkout still completing under the flood, while a "
+            "client downloading a response far larger than the "
+            "initial window replenishes credit with ordinary "
+            "WINDOW_UPDATEs and completes, a zero increment is "
+            "still rejected, and an ordinary checkout is "
+            "unaffected."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a one-byte
+        # WINDOW_UPDATE flood cut off at its budget with a
+        # checkout completing under it, and a download far
+        # larger than the initial window completing on
+        # ordinary replenishing WINDOW_UPDATEs with a zero
+        # increment still rejected - 4m in us-east, 8m in
+        # us-west and 12m in eu-west, where the edge fleet
+        # is largest and each node's budgets are re-proved.
+        # The total is 24m, 15m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            "If edge CPU saturates while bandwidth is modest, "
+            "the origin is idle and almost no DATA moves, count "
+            "frames by type: a flood of one-byte WINDOW_UPDATE "
+            "frames granting credit nobody needs, none of them "
+            "flow-controlled, can crowd HEADERS and DATA off "
+            "the workers without a single request completing.",
+            "Do not ignore WINDOW_UPDATE or stop honouring "
+            "credit, and do not add workers for the flood to "
+            "fill; give WINDOW_UPDATE a per-connection and "
+            "global budget, coalesce increments that exceed "
+            "anything pending, schedule control work fairly "
+            "against request frames, and close connections "
+            "that keep exceeding the budget with GOAWAY "
+            "ENHANCE_YOUR_CALM.",
+            "Prove both halves per region - a flood is cut "
+            "off at its budget with a checkout completing "
+            "under it, a download far larger than the initial "
+            "window completes on ordinary WINDOW_UPDATEs, a "
+            "zero increment is still rejected and an ordinary "
+            "checkout is unaffected; eu-west is slowest.",
+        ),
+        impact_stages=(
+            "The edge processes HTTP/2 WINDOW_UPDATE frames "
+            "with no per-connection or global rate budget and "
+            "no check on whether the granted credit is usable, "
+            "with control frames handled ahead of request "
+            "frames",
+            "Attackers send one-byte WINDOW_UPDATE increments "
+            "as fast as a modest number of connections allows, "
+            "so edge workers saturate on window accounting and "
+            "scheduler wake-ups for writers with nothing to "
+            "send",
+            "Legitimate multiplexed checkouts wait behind "
+            "control-frame work and time out on every edge "
+            "node while bandwidth stays modest, almost no DATA "
+            "moves, the origin sits idle and HTTP/1.1 clients "
+            "are unaffected",
+        ),
+    ),
+
 }
 
 
