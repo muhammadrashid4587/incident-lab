@@ -12361,6 +12361,144 @@ SCENARIOS = {
             "reporting healthy",
         ),
     ),
+    "http2-extended-connect-websocket-failure": Scenario(
+        name="http2-extended-connect-websocket-failure",
+        service="checkout-edge",
+        title=(
+            "The edge advertises HTTP/2 Extended CONNECT for WebSockets "
+            "but its upstream translator sets END_STREAM on the "
+            "forwarded HEADERS, so the origin answers 200 on a "
+            "half-closed stream and every WebSocket frame then fails "
+            "with STREAM_CLOSED while HTTP/1.1 Upgrade and ordinary "
+            "HTTP/2 requests stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's live order-status feed moves from HTTP/1.1 "
+            "Upgrade to WebSockets over HTTP/2 Extended CONNECT (RFC "
+            "8441) so the socket can share the shopper's existing "
+            "HTTP/2 connection instead of opening a second one. The "
+            "edge correctly sends SETTINGS_ENABLE_CONNECT_PROTOCOL=1 in "
+            "its initial SETTINGS frame, and browsers that support it "
+            "open the socket with a HEADERS frame carrying "
+            ":method=CONNECT, :protocol=websocket, :scheme, :authority "
+            "and :path, deliberately without END_STREAM, because the "
+            "stream must stay open in both directions to carry "
+            "WebSocket DATA frames after the handshake. What the "
+            "rollout misses is in the edge's upstream translator: it "
+            "models every forwarded request as "
+            "headers-then-optional-body, treats the completed header "
+            "block as a complete request, and sets END_STREAM on the "
+            "HEADERS it forwards to the origin. The origin therefore "
+            "sees a well-formed Extended CONNECT on a stream the client "
+            "has already half-closed; it accepts the handshake and "
+            "answers 200, but the stream is half-closed (remote) from "
+            "its side, so the browser's first WebSocket frame - and "
+            "every ping, pong and order-status subscription after it - "
+            "arrives as DATA on a closed stream and is reset with "
+            "STREAM_CLOSED. From the shopper's side the socket connects "
+            "and immediately drops, the client retries on the same "
+            "HTTP/2 connection because the setting says Extended "
+            "CONNECT is available, and the order-status page sits on a "
+            "spinner through an endless connect-drop-retry loop. "
+            "Everything else is healthy: ordinary HTTP/2 checkout "
+            "requests on the very same connections succeed, because for "
+            "them END_STREAM on HEADERS is correct; WebSockets over "
+            "HTTP/1.1 Upgrade still work, because that path has no "
+            "stream flags to get wrong; sockets established before the "
+            "rollout keep carrying updates; and the page-load and "
+            "HTTP/1.1-probe synthetics stay green, so only shoppers "
+            "whose browsers learned the new setting break. This is not "
+            "http3-extended-connect-websocket-failure, where the "
+            ":protocol pseudo-header is dropped in translation and the "
+            "origin answers 501 to a plain CONNECT - here every "
+            "pseudo-header arrives intact and the handshake itself "
+            "succeeds, it is the stream state that is wrong; it is not "
+            "http2-flow-control-window-stall, where DATA waits on "
+            "an exhausted window - here DATA is refused outright "
+            "on a half-closed stream; and it is not header "
+            "stripping - no header is missing, one flag is "
+            "added. The team must not withdraw "
+            "SETTINGS_ENABLE_CONNECT_PROTOCOL fleet-wide and silently "
+            "strand WebSockets on a second connection forever, nor "
+            "teach the origin to accept DATA after END_STREAM, nor "
+            "special-case the order-status path by string-matching it "
+            "at the edge, nor force shoppers back to HTTP/1.1 by "
+            "disabling HTTP/2; instead forward Extended CONNECT HEADERS "
+            "without END_STREAM and keep the stream open for DATA in "
+            "both directions, add a translator test that asserts stream "
+            "flags survive forwarding for CONNECT with :protocol, make "
+            "the client fall back to HTTP/1.1 Upgrade after repeated "
+            "immediate closes instead of retrying Extended CONNECT "
+            "forever, and alert on STREAM_CLOSED resets and on "
+            "WebSocket sockets that close within a second of a 200 "
+            "handshake, split by negotiated protocol. The primary acks "
+            "in 3m, on time against the standard policy's 5m window, "
+            "then ships the flag fix while the impact grows from the "
+            "setting advertising a stream state the translator cannot "
+            "honour, to every new socket connecting and instantly "
+            "dropping, to order-status going dark for exactly the "
+            "shoppers on the newest protocol behind green synthetics. "
+            "The fix is only real once a probe in every region proves "
+            "both halves - a WebSocket over HTTP/2 Extended CONNECT "
+            "completes its handshake, echoes a frame and carries a live "
+            "order-status update with the stream still open, and "
+            "HTTP/1.1 Upgrade still works, while a plain CONNECT tunnel "
+            "request with no :protocol is still refused and ordinary "
+            "HTTP/2 requests still end their streams correctly."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=9,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a WebSocket over
+        # HTTP/2 Extended CONNECT handshakes, echoes and
+        # carries an order-status update with the stream
+        # still open, and HTTP/1.1 Upgrade still works,
+        # while a plain CONNECT with no :protocol is still
+        # refused - 4m in us-east, 7m in us-west and 12m in
+        # eu-west, where the most edge builds and browser
+        # mixes must be sampled. The total is 23m, 14m more
+        # than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            "If a WebSocket over HTTP/2 gets a 200 handshake and then "
+            "drops on its first frame with STREAM_CLOSED while HTTP/1.1 "
+            "Upgrade works, read the stream flags, not the headers: "
+            "Extended CONNECT HEADERS must not carry END_STREAM, "
+            "because the stream has to stay open for WebSocket DATA in "
+            "both directions.",
+            "Do not withdraw SETTINGS_ENABLE_CONNECT_PROTOCOL, teach "
+            "the origin to accept DATA after END_STREAM, or disable "
+            "HTTP/2; forward Extended CONNECT HEADERS without "
+            "END_STREAM and test that stream flags survive the upstream "
+            "translator.",
+            "Prove both halves per region - an HTTP/2 Extended CONNECT "
+            "socket handshakes, echoes and carries an order-status "
+            "update, and HTTP/1.1 Upgrade still works, while a plain "
+            "CONNECT with no :protocol is still refused; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "The edge starts advertising "
+            "SETTINGS_ENABLE_CONNECT_PROTOCOL=1 for WebSockets over "
+            "HTTP/2, but its upstream translator sets END_STREAM on the "
+            "forwarded Extended CONNECT HEADERS, half-closing every "
+            "socket stream before the handshake completes",
+            "Every new order-status socket answers 200 and then resets "
+            "with STREAM_CLOSED on its first WebSocket frame, while "
+            "ordinary HTTP/2 requests on the same connections and "
+            "HTTP/1.1 Upgrade sockets stay healthy",
+            "Shoppers' clients retry Extended CONNECT on the same "
+            "connection and loop connect-drop-retry, order-status pages "
+            "sit on a spinner, and page-load plus HTTP/1.1-probe "
+            "synthetics keep reporting green",
+        ),
+    ),
 }
 
 
