@@ -32335,6 +32335,269 @@ class TestKubernetesGatewayApiListenerHostnameIntersectionScenario(
         self.assertIn("82/100", out)
 
 
+
+class TestKubernetesGatewayApiHttpRouteParentRefsSectionNameScenario(
+        unittest.TestCase):
+    """kubernetes-gateway-api-httproute-parentrefs-sectionname:
+    checkout's HTTPRoute pins its parentRef to the shared
+    Gateway's https listener by sectionName, a platform
+    template rename of that listener to websecure leaves the
+    sectionName matching no listener, and checkout detaches
+    with NoMatchingParent while routes naming no section
+    keep working.
+
+    Distinct from kubernetes-gateway-api-httproute-parentrefs
+    (the parentRef namespace was stripped and the Gateway
+    resolved in the wrong namespace; here name and namespace
+    are correct and only the sectionName is stale), from
+    kubernetes-gateway-api-listener-allowedroutes (the
+    listener refuses the route's namespace; here no listener
+    is ever selected to refuse it) and from
+    kubernetes-gateway-api-listener-hostname-intersection
+    (the route attaches and stays Accepted; here nothing
+    attaches at all).
+
+    The primary acks on time in 4m, mitigates in 22m and
+    scores 95, burning 60.2% of the monthly error budget.
+    Confirming https checkout reaches checkout-v1 and
+    catalog still loads, while http still only redirects
+    and a probe pinned to the stale https sectionName still
+    reports NoMatchingParent, in every region, costs 23m:
+    5m in us-east, 7m in us-west and 11m in eu-west, where
+    the most renamed listeners and pinned routes must be
+    sampled - so mitigation lands at 49m and the score drops
+    to 83, 7 points below the 90 the 3m-default costs
+    scored, and the burn reaches 113.4%.
+    """
+
+    NAME = ("kubernetes-gateway-api-httproute-"
+            "parentrefs-sectionname")
+
+    def test_parentrefs_sectionname_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 23)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+        # The attachment logic at the heart of the incident:
+        # a parentRef with a sectionName attaches only to
+        # the listener of that name; without one it attaches
+        # to every listener on the Gateway.
+        def attached_listeners(section_name, listeners):
+            if section_name is None:
+                return set(listeners)
+            return {name for name in listeners
+                    if name == section_name}
+
+        before = ["http", "https"]
+        after = ["web", "websecure"]
+        # Before the rename the pin selected https alone,
+        # which is the TLS-only behaviour checkout wants.
+        self.assertEqual(
+            attached_listeners("https", before), {"https"})
+        # The broken state: after the rename the stale
+        # sectionName matches no listener, so the route
+        # attaches to nothing - NoMatchingParent - even
+        # though the Gateway and its listeners are healthy.
+        self.assertEqual(
+            attached_listeners("https", after), set())
+        # Catalog names no sectionName, so it attaches to
+        # every listener before and after, which is why
+        # catalog kept loading through the rename.
+        self.assertEqual(
+            attached_listeners(None, after),
+            {"web", "websecure"})
+        # Dropping sectionName would reattach checkout but
+        # to the plain http web listener too, undoing the
+        # TLS-only pin; renaming back would detach the
+        # platform routes already pinned to websecure.
+        self.assertIn("web", attached_listeners(None, after))
+        self.assertEqual(
+            attached_listeners("websecure", before), set())
+        # The fix: move the pin to the new name. Checkout
+        # attaches to websecure alone, catalog is unchanged,
+        # and a probe still pinned to https still attaches
+        # to nothing.
+        self.assertEqual(
+            attached_listeners("websecure", after),
+            {"websecure"})
+        self.assertEqual(
+            attached_listeners(None, after),
+            {"web", "websecure"})
+        self.assertEqual(
+            attached_listeners("https", after), set())
+
+    def test_unverified_scores_95(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 26)
+        self.assertEqual(score.time_to_resolve_min, 31)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (4m ack inside 5m grace) - 5 (26m to
+        # mitigate past the 15m grace, halved) = 95.
+        self.assertEqual(score.points, 95)
+        self.assertEqual(score.downtime_min, 26)
+        self.assertEqual(score.error_budget_burn_pct, 60.2)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get(self.NAME).impact_stages[:1]))
+
+    def test_verified_per_region_scores_83(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 23)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 11})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(9, "us-east"), (16, "us-west"),
+             (27, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (5m)",
+             "fix confirmed in us-west (7m)",
+             "fix confirmed in eu-west (11m)"])
+        self.assertEqual(score.time_to_mitigate_min, 49)
+        self.assertEqual(score.time_to_resolve_min, 54)
+        # 100 - 0 - 0 - 17 (49m past 15m grace, halved) = 83.
+        self.assertEqual(score.points, 83)
+        self.assertEqual(score.downtime_min, 49)
+        self.assertEqual(score.error_budget_burn_pct, 113.4)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 5m, us-west 7m, eu-west 11m, +23m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 5, "us-west": 7, "eu-west": 11})
+
+    def test_default_cost_run_scores_90(self):
+        default = replace(
+            get(self.NAME),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (10, "us-west"),
+             (13, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 35)
+        self.assertEqual(result.score.time_to_resolve_min, 40)
+        self.assertEqual(result.score.points, 90)
+        self.assertEqual(result.score.error_budget_burn_pct, 81.0)
+
+    def test_what_if_turning_verification_on_costs_12_points(self):
+        base = simulate(get(self.NAME), DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 83)
+        self.assertEqual(outcome.points_delta, -12)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get(self.NAME), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 22\nresolve 5\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 83)
+        plain_drill = run_drill(
+            get(self.NAME), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 4\nmitigate 22\nresolve 5\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get(self.NAME), DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 95)
+
+    def test_template_round_trips_sectionname(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {self.NAME: data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_shift_runs_sectionname_like_a_run(self):
+        # Burns 60.2% and disk-full another 53.2% (113.4%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get(self.NAME),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [95, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 113.4)
+        self.assertEqual(shift.shift_points, 63.7)
+        verified = simulate_shift(
+            [get(self.NAME)], DEFAULT_POLICY,
+            slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [83])
+        self.assertEqual(verified.total_burn_pct, 113.4)
+
+    def test_cli_runs_sectionname(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("95/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     23m "
+            "(us-east 5m, us-west 7m, eu-west 11m)", out)
+        self.assertIn("83/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -33556,7 +33819,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.180.0", text)
+        self.assertIn("Generated by incident-lab 0.181.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -33759,7 +34022,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.180.0")
+                         "incident-lab 0.181.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -34420,7 +34683,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.180.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.181.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
