@@ -28880,6 +28880,215 @@ class TestKubernetesGatewayApiListenerAllowedRoutesScenario(
         self.assertIn("80/100", out)
 
 
+class TestKubernetesGatewayApiGrpcRouteScenario(
+        unittest.TestCase):
+    """kubernetes-gateway-api-grpcroute: checkout's GRPCRoute
+    matches payments.v1.ChargeService/charge in lower case,
+    taken from the proto's JSON naming, while the generated
+    client calls Charge, and GRPCRoute method matching is
+    Exact and case-sensitive, so the route is Accepted=True
+    and ResolvedRefs=True yet no RPC ever matches and the
+    Gateway answers every charge with UNIMPLEMENTED while
+    the pods and Service stay healthy.
+
+    Distinct from kubernetes-gateway-api-listener-
+    allowedroutes (route never attaches; here it attaches
+    and is counted, it simply never matches) and from
+    kubernetes-gateway-api-httproute-backendref (backend
+    not permitted; here the backend resolves).
+
+    The primary acks on time in 3m, mitigates in 24m and
+    scores 94, burning 62.5% of the monthly error budget.
+    Confirming a real Charge RPC through the Gateway
+    completes while an unnamed method such as Refund is
+    still UNIMPLEMENTED and not forwarded, in every region,
+    costs 29m: 6m in us-east, 9m in us-west and 14m in
+    eu-west, where the most Gateway listeners and gRPC
+    services must be sampled - so mitigation lands at 56m
+    and the score drops to 80, 10 points below the 90 the
+    3m-default costs scored, and the burn reaches 129.6%.
+    """
+
+    NAME = "kubernetes-gateway-api-grpcroute"
+
+    def test_grpcroute_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 14})
+        self.assertEqual(scenario.verify_delay_min_total(), 29)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+
+    def test_unverified_scores_94(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 27)
+        self.assertEqual(score.time_to_resolve_min, 36)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.ack_late_min, 0)
+        self.assertAlmostEqual(score.ack_credit, 1.0)
+        self.assertEqual(score.verify_delay_min, 0)
+        # 100 - 0 - 0 (3m ack inside 5m grace) - 6 (27m to
+        # mitigate past the 15m grace, halved) = 94.
+        self.assertEqual(score.points, 94)
+        self.assertEqual(score.downtime_min, 27)
+        self.assertEqual(score.error_budget_burn_pct, 62.5)
+        chain = result.escalation_chain
+        self.assertEqual(len(chain), 1)
+        self.assertEqual([step.outcome for step in chain],
+                         ["acked"])
+        self.assertEqual([step.paged_at_min for step in chain],
+                         [0])
+        self.assertEqual(
+            [step.impact for step in chain],
+            list(get(self.NAME).impact_stages[:1]))
+
+    def test_verified_per_region_scores_80(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 29)
+        self.assertEqual(result.verify_delay_min_by_region,
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 14})
+        verified = [event for event in result.timeline.events
+                    if event.kind == "verified"]
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in verified],
+            [(9, "us-east"), (18, "us-west"),
+             (32, "eu-west")])
+        self.assertEqual(
+            [event.detail for event in verified],
+            ["fix confirmed in us-east (6m)",
+             "fix confirmed in us-west (9m)",
+             "fix confirmed in eu-west (14m)"])
+        self.assertEqual(score.time_to_mitigate_min, 56)
+        self.assertEqual(score.time_to_resolve_min, 65)
+        # 100 - 0 - 0 - 20 (56m past 15m grace, halved) = 80.
+        self.assertEqual(score.points, 80)
+        self.assertEqual(score.downtime_min, 56)
+        self.assertEqual(score.error_budget_burn_pct, 129.6)
+        debrief = generate_debrief(result)
+        self.assertIn(
+            "Purge verification: per-region "
+            "(us-east 6m, us-west 9m, eu-west 14m, +29m)",
+            debrief.render())
+        self.assertEqual(
+            debrief.to_dict()["summary"]
+            ["verify_delay_min_by_region"],
+            {"us-east": 6, "us-west": 9, "eu-west": 14})
+
+    def test_default_cost_run_scores_90(self):
+        default = replace(
+            get(self.NAME),
+            verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(6, "us-east"), (9, "us-west"),
+             (12, "eu-west")])
+        self.assertEqual(result.score.time_to_mitigate_min, 36)
+        self.assertEqual(result.score.time_to_resolve_min, 45)
+        self.assertEqual(result.score.points, 90)
+        self.assertEqual(result.score.error_budget_burn_pct, 83.3)
+
+    def test_what_if_turning_verification_on_costs_14_points(self):
+        base = simulate(get(self.NAME), DEFAULT_POLICY)
+        outcome = what_if(base, purge_verification="per-region")
+        self.assertEqual(outcome.replayed.score.points, 80)
+        self.assertEqual(outcome.points_delta, -14)
+
+    def test_drill_matches_run_for_same_decisions(self):
+        drill = run_drill(
+            get(self.NAME), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 24\nresolve 9\n"),
+            prompt_stream=io.StringIO(),
+            purge_verification="per-region")
+        run = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        self.assertEqual(drill.to_dict(), run.to_dict())
+        self.assertEqual(drill.score.points, 80)
+        plain_drill = run_drill(
+            get(self.NAME), DEFAULT_POLICY,
+            input_stream=io.StringIO(
+                "ack 3\nmitigate 24\nresolve 9\n"),
+            prompt_stream=io.StringIO())
+        plain_run = simulate(get(self.NAME), DEFAULT_POLICY)
+        self.assertEqual(plain_drill.to_dict(),
+                         plain_run.to_dict())
+        self.assertEqual(plain_drill.score.points, 94)
+
+    def test_template_round_trips_grpcroute(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["regions"],
+                         ["us-east", "us-west", "eu-west"])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 6, "us-west": 9,
+                          "eu-west": 14})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump(
+                {"scenarios": {self.NAME: data}},
+                handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_shift_runs_grpcroute_like_a_run(self):
+        # Burns 62.5% and disk-full another 53.2% (115.7%
+        # total), so a shift scheduling it first runs
+        # disk-full, skips latency-spike.
+        shift = simulate_shift(
+            [get(self.NAME),
+             get("disk-full"), get("latency-spike")],
+            DEFAULT_POLICY, slo_percent=99.9)
+        self.assertEqual(
+            [run.score.points for run in shift.runs], [94, 96])
+        self.assertTrue(shift.budget_exhausted)
+        self.assertEqual(shift.skipped, ["latency-spike"])
+        self.assertEqual(shift.total_burn_pct, 115.7)
+        self.assertEqual(shift.shift_points, 63.3)
+        verified = simulate_shift(
+            [get(self.NAME)], DEFAULT_POLICY,
+            slo_percent=99.9,
+            purge_verification="per-region")
+        self.assertEqual(
+            [run.score.points for run in verified.runs], [80])
+        self.assertEqual(verified.total_burn_pct, 129.6)
+
+    def test_cli_runs_grpcroute(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("94/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     29m "
+            "(us-east 6m, us-west 9m, eu-west 14m)", out)
+        self.assertIn("80/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -30101,7 +30310,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.165.0", text)
+        self.assertIn("Generated by incident-lab 0.166.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -30304,7 +30513,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.165.0")
+                         "incident-lab 0.166.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -30965,7 +31174,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.165.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.166.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

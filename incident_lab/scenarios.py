@@ -12648,6 +12648,142 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-grpcroute": Scenario(
+        name="kubernetes-gateway-api-grpcroute",
+        service="checkout-gateway",
+        title=(
+            "Checkout's GRPCRoute matches method charge in lower case while "
+            "the generated client calls Charge, and GRPCRoute method "
+            "matching is exact and case-sensitive, so the route is Accepted "
+            "and ResolvedRefs yet no RPC ever matches and every charge "
+            "returns UNIMPLEMENTED while the Gateway, pods and Service stay "
+            "healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's payment calls move behind the shared Kubernetes "
+            "Gateway API Gateway as a GRPCRoute: the generated client calls "
+            "payments.v1.ChargeService/Charge, which travels as an HTTP/2 "
+            "POST to :path /payments.v1.ChargeService/Charge, and the "
+            "GRPCRoute is meant to match that one method and forward it to "
+            "the payments-api Service. GRPCRoute matching is not "
+            "path-prefix routing like an HTTPRoute: each rule's matches are "
+            "ANDed together, and a method match names a service and a "
+            "method with type Exact by default, compared case-sensitively "
+            "against the service and method in the request path. The route "
+            "is written from the proto's JSON naming conventions instead of "
+            "the generated stub's, so its method match reads service "
+            "payments.v1.ChargeService, method charge in lower case - one "
+            "letter's case away from the Charge the client actually sends. "
+            "Nothing rejects it: charge is a perfectly valid method name, "
+            "so the Gateway reports Programmed=True, the GRPCRoute reports "
+            "Accepted=True and ResolvedRefs=True, it is counted in the "
+            "listener's AttachedRoutes, and the migration dashboard is "
+            "green - but no real RPC ever satisfies the match, so the data "
+            "plane has no rule for /payments.v1.ChargeService/Charge and "
+            "answers every charge itself with grpc-status 12 UNIMPLEMENTED "
+            "without reaching a pod. Everything downstream is healthy: the "
+            "payments pods are Ready, the Service has endpoints, a direct "
+            "in-cluster grpcurl to the Service completes a charge because "
+            "it bypasses route matching entirely, HTTPRoutes on the same "
+            "Gateway keep serving, and health synthetics that call "
+            "grpc.health.v1.Health/Check directly against the Service stay "
+            "green, so shoppers cannot pay while every status condition "
+            "says the route is fine. This is not "
+            "kubernetes-gateway-api-listener-allowedroutes, where the route "
+            "is Accepted=False with NotAllowedByListeners and never "
+            "attaches - here the route attaches and is counted, it simply "
+            "never matches; it is not "
+            "kubernetes-gateway-api-httproute-backendref, where "
+            "ResolvedRefs=False with RefNotPermitted leaves no permitted "
+            "backend - here the backend resolves and would serve if a "
+            "request ever matched; and it is not "
+            "load-balancer-ingress-outage, where a bad rule sends traffic "
+            "to the wrong place - here the rule sends traffic nowhere "
+            "because its match is unsatisfiable by the real client. The "
+            "team must not drop the method match and forward every gRPC "
+            "method on the listener to payments-api, switch the match to a "
+            "RegularExpression that matches any case or any method, rename "
+            "the proto method to lower case and break every generated "
+            "client, or bypass the Gateway with a hand-maintained ClusterIP "
+            "alias; instead correct the method match to Charge exactly as "
+            "the generated stub sends it, generate GRPCRoute matches from "
+            "the proto descriptor in CI so service and method names cannot "
+            "drift from the stub, add a contract check that every method "
+            "match names a method that exists in the service's descriptor "
+            "with that exact case, and alert on UNIMPLEMENTED responses at "
+            "the Gateway split by :path, with synthetics that place a real "
+            "charge through the Gateway rather than grpcurling the Service. "
+            "The primary acks in 3m, on time against the standard policy's "
+            "5m window, then ships the corrected match while the impact "
+            "grows from the route landing Accepted behind a green "
+            "dashboard, to every charge through the Gateway returning "
+            "UNIMPLEMENTED, to checkout unable to take money while "
+            "direct-to-Service checks report healthy. The fix is only real "
+            "once a probe in every region proves both halves - a real "
+            "Charge RPC through the Gateway completes against payments-api, "
+            "while an RPC to a method the route does not name, such as "
+            "Refund on the same service, is still UNIMPLEMENTED at the "
+            "Gateway and no other method is forwarded to payments-api."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=24,
+        resolve_delay_min=9,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a real Charge RPC
+        # through the Gateway completes, while an unnamed
+        # method such as Refund is still UNIMPLEMENTED and
+        # not forwarded - 6m in us-east, 9m in us-west and
+        # 14m in eu-west, where the most Gateway listeners
+        # and gRPC services must be sampled. The total is
+        # 29m, 20m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 9, "eu-west": 14,
+        },
+        hints=(
+            (
+                "If the GRPCRoute is Accepted=True and ResolvedRefs=True but "
+                "charges return UNIMPLEMENTED at the Gateway, compare the "
+                "method match against the :path the generated client sends "
+                "character by character: GRPCRoute method matching is Exact and "
+                "case-sensitive, so charge never matches Charge."
+            ),
+            (
+                "Do not drop the method match, widen it to a RegularExpression, "
+                "or rename the proto method; correct the match to Charge as the "
+                "generated stub sends it and generate matches from the proto "
+                "descriptor in CI."
+            ),
+            (
+                "Prove both halves per region - a real Charge RPC through the "
+                "Gateway completes, while an unnamed method such as Refund is "
+                "still UNIMPLEMENTED and not forwarded to payments-api; eu-west "
+                "is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's GRPCRoute lands with a method match for "
+                "payments.v1.ChargeService/charge in lower case, taken from the "
+                "proto's JSON naming, and reports Accepted=True and "
+                "ResolvedRefs=True behind a green migration dashboard"
+            ),
+            (
+                "The generated client calls Charge with a capital C, GRPCRoute "
+                "method matching is exact and case-sensitive, so no RPC ever "
+                "matches and the Gateway answers every charge itself with "
+                "grpc-status 12 UNIMPLEMENTED without reaching a pod"
+            ),
+            (
+                "Checkout cannot take money through the Gateway while its pods "
+                "are Ready, its Service completes direct in-cluster grpcurl "
+                "charges, and health synthetics that bypass the Gateway keep "
+                "reporting healthy"
+            ),
+        ),
+    ),
 }
 
 
