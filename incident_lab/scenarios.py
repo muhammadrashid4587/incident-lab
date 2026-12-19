@@ -12216,6 +12216,151 @@ SCENARIOS = {
             "synthetics keep reporting green",
         ),
     ),
+    "kubernetes-gateway-api-httproute-backendref": Scenario(
+        name="kubernetes-gateway-api-httproute-backendref",
+        service="checkout-gateway",
+        title=(
+            "A checkout HTTPRoute points its backendRef at a "
+            "payments Service in another namespace with no "
+            "ReferenceGrant permitting the cross-namespace "
+            "reference, so the Gateway accepts the route but "
+            "cannot resolve its backend and answers 500 while "
+            "the payments pods, Service and endpoints stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout is migrated from Ingress to the Kubernetes "
+            "Gateway API, and the payments Service is moved into "
+            "its own payments namespace in the same change. The "
+            "new HTTPRoute lives in the checkout namespace, "
+            "attaches to the shared Gateway through parentRefs, "
+            "matches the /checkout/pay path, and names its "
+            "backend with a backendRef to the payments-api "
+            "Service, port 443, namespace payments. What the "
+            "migration misses is that a backendRef into another "
+            "namespace is not permitted by the reference alone: "
+            "the target namespace must carry a ReferenceGrant "
+            "allowing HTTPRoutes from the checkout namespace to "
+            "reference that Service, and no such grant was ever "
+            "created in payments - the grant the team did write "
+            "was applied into checkout, where it grants nothing, "
+            "because a ReferenceGrant only takes effect in the "
+            "namespace of the resource being referenced. The "
+            "Gateway itself is Programmed and the route is "
+            "Accepted, so the migration dashboard is green, but "
+            "the route's ResolvedRefs condition is False with "
+            "reason RefNotPermitted, the data plane has no "
+            "permitted backend for the matched path, and every "
+            "payment request through the Gateway answers 500 "
+            "without ever reaching a payments pod. Everything "
+            "behind the route is healthy: the payments pods are "
+            "Ready, the Service has endpoints, and a curl from "
+            "inside the cluster straight to "
+            "payments-api.payments.svc succeeds, which is exactly "
+            "why the service-level synthetics stay green; other "
+            "HTTPRoutes on the same Gateway whose backends live "
+            "in their own namespaces keep serving, and only the "
+            "one cross-namespace reference breaks. Shoppers can "
+            "browse and fill a cart but cannot pay, and the "
+            "retries pile onto a Gateway that is faithfully "
+            "refusing a reference nobody authorised. This is not "
+            "load-balancer-ingress-outage, where a bad routing "
+            "rule pushes traffic to a standby ingress - here the "
+            "rule matches and the Gateway is up, it is the "
+            "backend reference that is not permitted; it is not "
+            "kubernetes-network-policy-deny-all, where packets "
+            "to healthy pods are dropped by policy - here no "
+            "packet is ever sent to a pod; and it is not "
+            "kubernetes-image-pull-secret-rotation, where a "
+            "namespace-scoped Secret holds a dead credential - "
+            "here the namespace scoping is about permission to "
+            "reference, not about a credential. The team must "
+            "not move payments back into the checkout namespace "
+            "to dodge the grant, nor write a ReferenceGrant "
+            "allowing every namespace and kind to reference "
+            "every Service in payments, nor point the route at a "
+            "hand-maintained ClusterIP or an ExternalName alias "
+            "to bypass the reference check, nor disable the "
+            "Gateway controller's reference validation; instead "
+            "create a narrowly scoped ReferenceGrant in the "
+            "payments namespace - from HTTPRoutes in the "
+            "checkout namespace, to the payments-api Service "
+            "only - manage the route and the grant together in "
+            "GitOps so a namespace move cannot land one without "
+            "the other, add a CI check that every cross-"
+            "namespace backendRef has a matching grant in the "
+            "target namespace, and alert on ResolvedRefs=False "
+            "and RefNotPermitted on every HTTPRoute, with "
+            "synthetics that pay through the Gateway rather "
+            "than curling the Service directly. The primary "
+            "acks in 4m, on time against the standard policy's "
+            "5m window, then ships the grant while the impact "
+            "grows from the migration landing behind a green "
+            "dashboard, to every payment through the Gateway "
+            "answering 500, to checkout unable to take money "
+            "while direct-to-Service checks keep reporting "
+            "healthy. The fix is only real once a probe in every "
+            "region proves both halves - a payment through the "
+            "Gateway completes and the route reports "
+            "ResolvedRefs=True, while an HTTPRoute from an "
+            "unauthorised namespace referencing the same "
+            "payments Service is still RefNotPermitted and the "
+            "grant opens no other Service in payments."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=10,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a payment through
+        # the Gateway completes with ResolvedRefs=True, and an
+        # HTTPRoute from an unauthorised namespace referencing
+        # the same payments Service is still RefNotPermitted
+        # with no other Service opened - 5m in us-east, 9m in
+        # us-west and 12m in eu-west, where the most Gateway
+        # listeners and namespaces must be sampled. The total
+        # is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 12,
+        },
+        hints=(
+            "If payments answer 500 through the Gateway while "
+            "the pods are Ready and a direct curl to the Service "
+            "succeeds, read the HTTPRoute status, not the pods: "
+            "Accepted=True with ResolvedRefs=False and reason "
+            "RefNotPermitted means the cross-namespace "
+            "backendRef has no ReferenceGrant in the target "
+            "namespace permitting it.",
+            "Do not move payments back, grant every namespace "
+            "access to every Service, or bypass the reference "
+            "check with a ClusterIP; create a narrow "
+            "ReferenceGrant in the payments namespace, from "
+            "HTTPRoutes in checkout to payments-api only.",
+            "Prove both halves per region - a payment through "
+            "the Gateway completes with ResolvedRefs=True, and "
+            "a route from an unauthorised namespace to the same "
+            "Service is still RefNotPermitted; eu-west is "
+            "slowest.",
+        ),
+        impact_stages=(
+            "The Gateway API migration lands: the Gateway is "
+            "Programmed and the checkout HTTPRoute is Accepted, "
+            "but its backendRef into the payments namespace has "
+            "no ReferenceGrant there, so ResolvedRefs is False "
+            "with RefNotPermitted and the dashboard still looks "
+            "green",
+            "Every payment request matching /checkout/pay "
+            "through the Gateway answers 500 with no permitted "
+            "backend, while the payments pods, Service and "
+            "endpoints stay healthy and direct in-cluster curls "
+            "to the Service succeed",
+            "Shoppers can browse and fill carts but cannot "
+            "pay, retries pile onto the Gateway, and service-"
+            "level synthetics that bypass the Gateway keep "
+            "reporting healthy",
+        ),
+    ),
 }
 
 
