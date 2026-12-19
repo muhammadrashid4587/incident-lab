@@ -13584,6 +13584,149 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-request-mirror": Scenario(
+        name="kubernetes-gateway-api-httproute-request-mirror",
+        service="checkout-gateway",
+        title=(
+            "Checkout's payments HTTPRoute carries a RequestMirror filter "
+            "mirroring 100% of charge POSTs to payments-v2 for shadowing, "
+            "but payments-v2 shares the production issuer credentials and "
+            "orders database, so every mirrored copy creates a second real "
+            "authorisation whose response is discarded"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's payments HTTPRoute on the shared Kubernetes Gateway "
+            "API Gateway gains a per-rule filter from the platform team's "
+            "shadowing template: filters type RequestMirror, requestMirror "
+            "backendRef payments-v2 and percent 100, copied from the "
+            "catalog route where mirroring every GET to catalog-v2 is "
+            "exactly how the new catalog build is shadow-tested. A mirror "
+            "is not a recording: the Gateway sends a real copy of each "
+            "request to the mirror backend and discards its response, which "
+            "is harmless for an idempotent catalog GET but not for POST "
+            "/charge, and payments-v2 was never isolated the way catalog-v2 "
+            "is - it was stood up from the production payments deployment "
+            "to get realistic behaviour, so it carries the production "
+            "issuer credentials and writes to the production orders "
+            "database. Every shopper charge therefore runs twice, once on "
+            "payments-api whose response the shopper sees and once on "
+            "payments-v2 whose authorisation nobody sees, leaving two holds "
+            "for one basket while the checkout itself reports a single "
+            "successful payment. Nothing rejects the route: RequestMirror "
+            "at percent 100 to a resolvable backendRef is a valid filter, "
+            "so the Gateway reports Programmed=True, the HTTPRoute reports "
+            "Accepted=True and ResolvedRefs=True and is counted in "
+            "AttachedRoutes behind a green dashboard. Everything downstream "
+            "looks healthy in isolation: the payments pods are Ready, the "
+            "Service has endpoints, /healthz answers in milliseconds, a "
+            "direct in-cluster charge places exactly one authorisation "
+            "because it bypasses the route's filters entirely, and the "
+            "catalog route carrying the same template shadow-tests "
+            "catalog-v2 exactly as intended because its GETs have no side "
+            "effects and its mirror target is isolated. This is not "
+            "kubernetes-gateway-api-httproute-retries, where the Gateway "
+            "replays a POST only after a 502, 503 or 504 - here the copy is "
+            "sent on every request, including the ones that succeed first "
+            "time; it is not kubernetes-gateway-api-httproute-filters, "
+            "where a URLRewrite filter mangles the path and the backend "
+            "404s - here the original request is untouched and succeeds, "
+            "the extra copy is the damage; and it is not "
+            "kubernetes-gateway-api-httproute-session-persistence, where a "
+            "cookie collision destroys state - here state is created twice. "
+            "The team must not lower percent to 10 and duplicate only one "
+            "charge in ten, keep mirroring charges and void the second "
+            "authorisation afterwards, strip RequestMirror from every route "
+            "and lose the catalog shadow testing the template exists for, "
+            "or bypass the Gateway for payments; instead remove the "
+            "RequestMirror filter from the non-idempotent charge rule, "
+            "mirror only idempotent methods, and if charge traffic must be "
+            "shadowed send it to a mirror target with test issuer "
+            "credentials and its own database that cannot create a real "
+            "authorisation, contract-check in CI that no route mirrors a "
+            "non-idempotent method to a backend holding production "
+            "credentials, and alert on authorisations per basket and "
+            "mirror-backend writes split by route, with synthetics that "
+            "place a test-mode charge through the Gateway and count "
+            "authorisations rather than curling the Service once. The "
+            "primary acks in 3m, on time against the standard policy's 5m "
+            "window, then ships the corrected route while the impact grows "
+            "from the mirror filter landing Accepted behind a green "
+            "dashboard, to every charge POST being copied to payments-v2 "
+            "and authorised a second time with its response discarded, to "
+            "shoppers finding two holds for one basket while pods, "
+            "/healthz, direct-to-Service charges and the catalog mirror "
+            "report healthy. The fix is only real once a probe in every "
+            "region proves both halves - a test-mode charge sent through "
+            "the Gateway creates exactly one authorisation and no copy "
+            "reaches a backend holding production credentials, while the "
+            "catalog route still mirrors its GETs to the isolated "
+            "catalog-v2 and a charge sent directly to the isolated shadow "
+            "target still cannot create a production authorisation."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=9,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - one test-mode
+        # charge through the Gateway creates exactly one
+        # authorisation with no copy to a backend holding
+        # production credentials, while catalog GET mirroring
+        # is unchanged and the isolated shadow target still
+        # cannot authorise for real - 6m in us-east, 9m in
+        # us-west and 12m in eu-west, where the most Gateway
+        # listeners and mirror targets must be sampled. The
+        # total is 27m, 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 9, "eu-west": 12,
+        },
+        hints=(
+            (
+                "If shoppers see two authorisations for one basket while the "
+                "route is Accepted=True and every checkout succeeds once, look "
+                "for a RequestMirror filter: the Gateway sends a real copy of "
+                "each charge POST to the mirror backend and discards its "
+                "response, so a mirror target holding production issuer "
+                "credentials charges again unseen."
+            ),
+            (
+                "Do not lower percent, void duplicates afterwards, or strip "
+                "mirroring everywhere; remove RequestMirror from the "
+                "non-idempotent charge rule, mirror only idempotent methods, "
+                "and give any charge shadow target test credentials and its own "
+                "database."
+            ),
+            (
+                "Prove both halves per region - one test-mode charge through "
+                "the Gateway creates exactly one authorisation with no copy to "
+                "a production-credential backend, catalog GET mirroring to its "
+                "isolated target is unchanged and the shadow target still "
+                "cannot authorise for real; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's payments HTTPRoute lands with a RequestMirror "
+                "filter mirroring 100% of charge POSTs to payments-v2 and "
+                "reports Accepted=True and ResolvedRefs=True behind a green "
+                "dashboard"
+            ),
+            (
+                "The Gateway copies every charge POST to payments-v2, which "
+                "shares the production issuer credentials and orders database, "
+                "so each charge is authorised a second time and that response "
+                "is discarded"
+            ),
+            (
+                "Shoppers find two holds for one basket while the pods are "
+                "Ready, /healthz and direct in-cluster charges succeed exactly "
+                "once, and the catalog route's mirroring works exactly as "
+                "intended"
+            ),
+        ),
+    ),
 }
 
 
