@@ -15159,6 +15159,163 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-backendref-port": Scenario(
+        name="kubernetes-gateway-api-httproute-backendref-port",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute backendRef is rewritten from the "
+            "checkout-v1 Service port 80 to the container targetPort "
+            "8080, so the Gateway finds no such Service port, reports "
+            "ResolvedRefs=False BackendNotFound and answers 500 while "
+            "pods and direct Service requests stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's HTTPRoute in the checkout namespace attaches to "
+            "the shared Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system, matches shop.example.com/checkout, and "
+            "sends it to a backendRef naming the checkout-v1 Service on "
+            "port 80. That 80 is the Service port: the Service exposes "
+            "port 80, named http, and forwards to targetPort 8080, "
+            "where the checkout container actually listens, so the "
+            "Gateway hands traffic to the Service and the Service does "
+            "the last hop to the pod. A platform routing-template "
+            "standardisation rewrites every backendRef port from the "
+            "workload's containerPort, on the assumption that the port "
+            "in a backendRef is where the application listens and that "
+            "naming 8080 talks to checkout more directly. It is not: "
+            "for a Service backendRef the port is required and is the "
+            "Service port number, not the target port, and checkout-v1 "
+            "exposes no Service port 8080. The route still attaches and "
+            "reports Accepted=True, because parentRefs, hostnames and "
+            "the listener are untouched, but its per-parent status "
+            "flips to ResolvedRefs=False with reason BackendNotFound "
+            "and the Gateway, having no resolvable backend for the "
+            "matched rule, answers every shopper following the cart, "
+            "email and ad links to shop.example.com/checkout with a 500 "
+            "it generates itself. The catalog route carrying the same "
+            "template is fine because the catalog Service happens to "
+            "expose port 8080 straight through to targetPort 8080, so "
+            "catalog keeps loading and proves DNS, TLS, the listener, "
+            "allowedRoutes and the template rollout itself are all "
+            "working, which is exactly why the canary looked safe. "
+            "Everything downstream looks healthy in isolation: "
+            "checkout-v1's pods are Ready, its Service has endpoints, "
+            "/healthz answers in milliseconds, a direct in-cluster "
+            "request to checkout-v1 on port 80 succeeds because the "
+            "Service still forwards 80 to 8080, a request straight to a "
+            "pod IP on 8080 succeeds too, and checkout-v1 logs no error "
+            "for the lost shoppers because no request ever reaches it. "
+            "This is not kubernetes-gateway-api-httproute-backendref, "
+            "where the backendRef crossed into the payments namespace "
+            "with no ReferenceGrant and ResolvedRefs failed with "
+            "RefNotPermitted - here route and Service share the "
+            "checkout namespace, no grant is needed, and the reference "
+            "is permitted but names a port the Service does not expose; "
+            "it is not kubernetes-gateway-api-httproute-parentrefs- "
+            "sectionname, where the route attached to no listener and "
+            "reported Accepted=False NoMatchingParent with Gateway 404s "
+            "- here attachment succeeds, Accepted stays True, and only "
+            "backend resolution fails, with 500s; and it is not "
+            "kubernetes-gateway-api-httproute-weighted-backendrefs, "
+            "where traffic split across backends by weight - here there "
+            "is one backend and no weight to get wrong, only its port. "
+            "The team must not add a second Service port 8080 just to "
+            "match the wrong reference and cement the confusion between "
+            "Service and container ports, renumber the Service port "
+            "from 80 to 8080 and break every in-cluster client already "
+            "calling checkout-v1 on 80, drop the backendRef port, which "
+            "a Service backendRef requires, point the route at a pod IP "
+            "or a hand-maintained alias to bypass Service resolution, "
+            "or bypass the Gateway for checkout; instead restore the "
+            "backendRef port from 8080 to 80 so it names the Service "
+            "port again and let the Service keep forwarding to "
+            "targetPort 8080, contract-check in CI that every "
+            "backendRef port is a port its Service actually exposes and "
+            "that no template derives it from containerPort or "
+            "targetPort, and alert on any route parent reporting "
+            "ResolvedRefs=False, with synthetics that enter checkout "
+            "through the Gateway exactly as the cart and email links do "
+            "rather than curling the Service or a pod. The primary acks "
+            "in 3m, on time against the standard policy's 5m window, "
+            "then restores the Service port while the impact grows from "
+            "the template rewrite landing Accepted behind a green "
+            "dashboard, to checkout reporting BackendNotFound and every "
+            "real link taking Gateway 500s no backend logs, to checkout "
+            "being unenterable while catalog, pods, /healthz and "
+            "direct-to-Service and direct-to-pod requests report "
+            "healthy. The fix is only real once a probe in every region "
+            "proves both halves - https shop.example.com/checkout "
+            "reaches checkout-v1 through the Gateway with "
+            "ResolvedRefs=True and catalog still loads, while a probe "
+            "route whose backendRef still names port 8080 still reports "
+            "BackendNotFound, the checkout-v1 Service still exposes "
+            "only port 80, and direct requests to the Service on 80 and "
+            "to a pod on 8080 still succeed."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=21,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - https checkout
+        # reaches checkout-v1 with ResolvedRefs=True and
+        # catalog still loads, while a probe backendRef on
+        # 8080 still reports BackendNotFound and the Service
+        # still exposes only port 80 - 4m in us-east, 8m in
+        # us-west and 10m in eu-west, where the most Gateway
+        # routes and Service ports must be sampled. The total
+        # is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 10,
+        },
+        hints=(
+            (
+                "If checkout 500s at the Gateway while catalog loads, the "
+                "route is Accepted and direct-to-Service requests succeed, "
+                "read the route's per-parent status: ResolvedRefs=False "
+                "BackendNotFound means the backendRef names a Service port "
+                "that does not exist - check it against the Service's "
+                "ports, not the container's."
+            ),
+            (
+                "Do not add a Service port 8080, renumber the Service, or "
+                "drop the backendRef port to make the reference resolve; "
+                "restore backendRef port 80, the Service port, and let the "
+                "Service forward to targetPort 8080."
+            ),
+            (
+                "Prove both halves per region - https checkout reaches "
+                "checkout-v1 with ResolvedRefs=True and catalog still "
+                "loads, while a probe backendRef on 8080 still reports "
+                "BackendNotFound, the Service still exposes only port 80, "
+                "and direct-to-Service and direct-to-pod still succeed; eu- "
+                "west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A template standardisation rewrites checkout's backendRef "
+                "port from the Service port 80 to the container targetPort "
+                "8080 and lands Accepted behind a green dashboard, while "
+                "catalog, whose Service exposes 8080, keeps loading"
+            ),
+            (
+                "Checkout's backendRef names a Service port that does not "
+                "exist, so the route reports ResolvedRefs=False "
+                "BackendNotFound and every cart, email and ad link takes "
+                "Gateway-generated 500s that no backend logs while catalog "
+                "keeps loading"
+            ),
+            (
+                "Checkout is unenterable from every real link while the "
+                "catalog route loads normally and checkout-v1's pods are "
+                "Ready, /healthz and direct requests to the Service on 80 "
+                "and to a pod on 8080 succeed exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
