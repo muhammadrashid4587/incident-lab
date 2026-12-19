@@ -12784,6 +12784,166 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-tlsroute": Scenario(
+        name="kubernetes-gateway-api-tlsroute",
+        service="checkout-gateway",
+        title=(
+            "Checkout's TLSRoute matches *.example.com while partner "
+            "terminals send SNI payments.checkout.example.com, and a "
+            "Gateway API wildcard hostname matches only one DNS label, "
+            "so the route is Accepted and ResolvedRefs yet no TLS "
+            "connection ever matches and every handshake is closed at "
+            "the Gateway while the listener, pods and Service stay "
+            "healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's partner terminals move behind the shared "
+            "Kubernetes Gateway API Gateway as a TLSRoute on a listener "
+            "with protocol TLS and tls.mode Passthrough: the Gateway "
+            "reads the SNI server name from the TLS ClientHello, matches "
+            "it against the TLSRoute's hostnames, and forwards the "
+            "still-encrypted connection to the payments-api Service, so "
+            "the backend presents its own certificate and still sees "
+            "each terminal's client certificate for mTLS. The terminals "
+            "connect to payments.checkout.example.com, but the route is "
+            "written with the wildcard hostname *.example.com on the "
+            "assumption that a wildcard swallows any depth of subdomain. "
+            "It does not: a Gateway API wildcard hostname matches "
+            "exactly one DNS label, so *.example.com matches "
+            "payments.example.com but not payments.checkout.example.com, "
+            "where two labels stand in front of example.com. Nothing "
+            "rejects the route: *.example.com is a valid hostname, so "
+            "the Gateway reports Programmed=True, the TLSRoute reports "
+            "Accepted=True and ResolvedRefs=True, it is counted in the "
+            "listener's AttachedRoutes, and the migration dashboard is "
+            "green - but no real ClientHello ever satisfies the match, "
+            "so the data plane has no route for that SNI and closes "
+            "every connection before any ServerHello, and the terminals "
+            "see a handshake failure with no HTTP status to log. "
+            "Everything downstream is healthy: the payments pods are "
+            "Ready, the Service has endpoints, a direct in-cluster "
+            "openssl s_client to the Service with -servername "
+            "payments.checkout.example.com completes the handshake and "
+            "a payment because it bypasses route matching entirely, "
+            "the backend certificate is valid and unexpired, HTTPRoutes "
+            "on the same Gateway keep serving, and TCP health checks "
+            "plus synthetics that connect without the partner SNI stay "
+            "green, so partners cannot pay while every status condition "
+            "says the route is fine. This is not "
+            "kubernetes-gateway-api-grpcroute, where an Exact method "
+            "match differs by one letter's case - here the SNI is "
+            "spelled exactly as intended and the wildcard's label "
+            "depth is wrong; it is not "
+            "kubernetes-gateway-api-listener-allowedroutes, where the "
+            "route is Accepted=False with NotAllowedByListeners and "
+            "never attaches - here it attaches and is counted, it "
+            "simply never matches; it is not "
+            "kubernetes-gateway-api-httproute-backendref, where "
+            "ResolvedRefs=False with RefNotPermitted leaves no "
+            "permitted backend - here the backend resolves and would "
+            "serve if a connection ever matched; and it is not "
+            "cert-expiry, where the leaf itself has expired - here no "
+            "certificate is ever presented, because the connection "
+            "dies at SNI routing before the backend is reached. The "
+            "team must not drop the hostnames and turn the TLSRoute "
+            "into a catch-all that forwards every SNI on the listener "
+            "to payments-api, switch the listener from Passthrough to "
+            "Terminate so the Gateway presents its own certificate and "
+            "the backend stops seeing terminal client certificates, "
+            "rename the partner endpoint to payments.example.com and "
+            "break every terminal's configured SNI and certificate "
+            "validation, or bypass the Gateway by pointing partner DNS "
+            "straight at a load balancer; instead correct the hostname "
+            "to payments.checkout.example.com exactly as the terminals "
+            "send it (or *.checkout.example.com if sibling names are "
+            "genuinely intended), generate TLSRoute hostnames from the "
+            "partner endpoint registry, add a CI check that every "
+            "wildcard hostname's label depth matches the SNI names it "
+            "is meant to serve, and alert on handshake closes with no "
+            "matching route split by SNI, with synthetics that "
+            "handshake through the Gateway using the real partner SNI "
+            "rather than connecting to the Service. The primary acks "
+            "in 3m, on time against the standard policy's 5m window, "
+            "then ships the corrected hostname while the impact grows "
+            "from the route landing Accepted behind a green dashboard, "
+            "to every partner handshake through the Gateway being "
+            "closed before ServerHello, to partners unable to pay "
+            "while direct-to-Service checks report healthy. The fix is "
+            "only real once a probe in every region proves both halves "
+            "- a TLS handshake through the Gateway with SNI "
+            "payments.checkout.example.com completes, the certificate "
+            "presented is the backend's own, proving Passthrough still "
+            "holds, and a payment completes, while a handshake with an "
+            "SNI the route does not name, such as "
+            "refunds.checkout.example.com, is still closed at the "
+            "Gateway and not forwarded to payments-api."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=25,
+        resolve_delay_min=10,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a handshake with
+        # SNI payments.checkout.example.com through the
+        # Gateway completes against the backend's own
+        # certificate, while an unnamed SNI such as
+        # refunds.checkout.example.com is still closed and
+        # not forwarded - 5m in us-east, 9m in us-west and
+        # 13m in eu-west, where the most Gateway listeners
+        # and partner SNI names must be sampled. The total
+        # is 27m, 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            (
+                "If the TLSRoute is Accepted=True and ResolvedRefs=True "
+                "but handshakes close before ServerHello, compare the "
+                "route hostnames against the SNI in the ClientHello "
+                "label by label: a Gateway API wildcard matches exactly "
+                "one DNS label, so *.example.com never matches "
+                "payments.checkout.example.com."
+            ),
+            (
+                "Do not drop the hostnames into a catch-all, switch the "
+                "listener to Terminate, or rename the partner endpoint; "
+                "correct the hostname to payments.checkout.example.com "
+                "as the terminals send it and check wildcard label "
+                "depth against the endpoint registry in CI."
+            ),
+            (
+                "Prove both halves per region - a handshake through the "
+                "Gateway with the partner SNI completes against the "
+                "backend's own certificate, while an unnamed SNI such "
+                "as refunds.checkout.example.com is still closed and "
+                "not forwarded; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's TLSRoute lands with the wildcard hostname "
+                "*.example.com for partner SNI "
+                "payments.checkout.example.com and reports Accepted=True "
+                "and ResolvedRefs=True behind a green migration "
+                "dashboard"
+            ),
+            (
+                "A Gateway API wildcard matches only one DNS label, so "
+                "no partner ClientHello ever matches and the Gateway "
+                "closes every handshake before ServerHello without "
+                "reaching a pod, while HTTPRoutes on the same Gateway "
+                "keep serving"
+            ),
+            (
+                "Partners cannot pay through the Gateway while its pods "
+                "are Ready, its Service completes direct in-cluster "
+                "handshakes with the same SNI, and health checks that "
+                "bypass SNI routing keep reporting healthy"
+            ),
+        ),
+    ),
 }
 
 
