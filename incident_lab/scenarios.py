@@ -14200,6 +14200,158 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-method-match": Scenario(
+        name="kubernetes-gateway-api-httproute-method-match",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute matches only GET to the new checkout-v2 and "
+            "POST to checkout-v1 with no catch-all, so PUT, PATCH and DELETE "
+            "edits, the partner storefront's OPTIONS preflight and HEAD "
+            "checks match no rule and take Gateway 404s while page loads and "
+            "order creation succeed"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's HTTPRoute on the shared Kubernetes Gateway API "
+            "Gateway is split by method for a migration from the platform "
+            "team's routing template: one rule matches PathPrefix /checkout "
+            "with method GET and points at checkout-v2, the new read and "
+            "page-rendering build, and a second matches PathPrefix /checkout "
+            "with method POST and points at checkout-v1, which still creates "
+            "orders, and there is no path-only catch-all, because the team "
+            "reasoned that GET and POST are checkout. Gateway API method "
+            "matching is exact and enumerating methods is an allowlist, so "
+            "every other verb the checkout API uses matches no rule: PUT "
+            "/checkout/address, PATCH and DELETE on cart items, the OPTIONS "
+            "preflight the partner storefront's browser sends before its "
+            "cross-origin POST - which the Gateway answers 404, so the "
+            "browser never sends the POST that would have matched - and HEAD, "
+            "which a GET match does not imply and which the CDN and uptime "
+            "checks use. Page loads and same-origin order creation succeed, "
+            "and the team's smoke test, which GETs the checkout page and "
+            "POSTs a test order, passes, while shoppers cannot change an "
+            "address, edit a quantity or remove an item, partner-storefront "
+            "checkout is blocked before it starts, and the CDN marks the "
+            "origin unhealthy on its HEAD checks. The catalog route carrying "
+            "the same template is fine because it enumerates every method its "
+            "clients use - GET and HEAD to catalog-read, POST to "
+            "catalog-search - and catalog has no PUT, PATCH or DELETE and no "
+            "cross-origin caller, so its enumeration is complete. Nothing "
+            "rejects the checkout route: GET and POST method matches are "
+            "valid rules, so the Gateway reports Programmed=True, the "
+            "HTTPRoute reports Accepted=True and ResolvedRefs=True and is "
+            "counted in AttachedRoutes behind a green dashboard. Everything "
+            "downstream looks healthy in isolation: both deployments' pods "
+            "are Ready, both Services have endpoints, /healthz answers in "
+            "milliseconds on each, a direct in-cluster PUT to checkout-v1 "
+            "updates the address by bypassing route matching entirely, and "
+            "neither backend logs the failed edits because the Gateway "
+            "generates the 404 itself. This is not "
+            "kubernetes-gateway-api-httproute-header-match, where an optional "
+            "header narrows a sole rule and most shoppers match nothing - "
+            "here the two commonest methods work and the forgotten verbs "
+            "fail; it is not "
+            "kubernetes-gateway-api-httproute-query-param-match, where every "
+            "request matches a rule and the wrong backend answers 404 - here "
+            "no backend sees the request at all; and it is not "
+            "kubernetes-gateway-api-httproute-filters, where a URLRewrite "
+            "filter mangles the path and the backend 404s - here the path is "
+            "untouched and the method alone excludes the request. The team "
+            "must not tunnel every edit through POST with a method-override "
+            "field, tell the partner storefront to move same-origin or drop "
+            "its preflight, point a catch-all at the unproven checkout-v2 for "
+            "writes it has never served, or bypass the Gateway for checkout; "
+            "instead restore a path-only catch-all rule to checkout-v1, the "
+            "proven backend that served every method before the migration, "
+            "keep the more specific GET rule to checkout-v2 and POST rule to "
+            "checkout-v1 above it, add an explicit HEAD rule alongside GET, "
+            "contract-check in CI that every HTTPRoute's method coverage "
+            "matches the methods its API and clients actually use, including "
+            "OPTIONS and HEAD, or keeps a catch-all, and alert on "
+            "Gateway-generated 404s split by method, with synthetics that "
+            "exercise every verb and a cross-origin preflight through the "
+            "Gateway rather than only loading the page and posting an order. "
+            "The primary acks in 3m, on time against the standard policy's 5m "
+            "window, then restores the catch-all while the impact grows from "
+            "the method-split rules landing Accepted behind a green "
+            "dashboard, to address, cart and partner-storefront requests "
+            "matching no rule and taking Gateway 404s no backend logs, to "
+            "checkout being editable by nobody while page loads, order "
+            "creation, pods, /healthz, direct-to-Service edits and the "
+            "catalog route report healthy. The fix is only real once a probe "
+            "in every region proves both halves - GET still reaches "
+            "checkout-v2 and POST still creates the order on checkout-v1, "
+            "while PUT, PATCH and DELETE edits succeed through the catch-all, "
+            "an OPTIONS preflight from the partner origin returns its CORS "
+            "headers and the POST after it succeeds, HEAD succeeds, an "
+            "unsupported TRACE reaches a backend and takes its 405 rather "
+            "than a Gateway 404 or a success, the catalog route is unchanged "
+            "and a direct request to checkout-v1 still succeeds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=23,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - GET still
+        # reaches checkout-v2 and POST still creates on
+        # checkout-v1, while PUT, PATCH and DELETE edits
+        # succeed through the catch-all, the partner
+        # OPTIONS preflight returns CORS headers and the
+        # POST after it succeeds, HEAD succeeds, TRACE
+        # takes a backend 405, catalog is unchanged and
+        # direct checkout-v1 requests still succeed - 4m
+        # in us-east, 9m in us-west and 12m in eu-west,
+        # where the most Gateway listeners and method
+        # variants must be sampled. The total is 25m, 16m
+        # more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 9, "eu-west": 12,
+        },
+        hints=(
+            (
+                "If page loads and order creation work but edits 404 with "
+                "nothing in either backend's log, list the methods the route "
+                "matches: GET and POST rules with no catch-all are an "
+                "allowlist, and PUT, PATCH, DELETE, OPTIONS and HEAD match no "
+                "rule."
+            ),
+            (
+                "Do not tunnel edits through POST or drop the partner "
+                "preflight; restore a path-only catch-all to checkout-v1 "
+                "under the specific GET and POST rules, and add HEAD "
+                "alongside GET."
+            ),
+            (
+                "Prove both halves per region - GET reaches checkout-v2, POST "
+                "creates on checkout-v1, PUT, PATCH and DELETE edits, the "
+                "partner OPTIONS preflight and HEAD succeed, TRACE takes a "
+                "backend 405, and catalog is unchanged; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's HTTPRoute matches PathPrefix /checkout with "
+                "method GET to checkout-v2 and method POST to checkout-v1, "
+                "with no catch-all, and reports Accepted=True and "
+                "ResolvedRefs=True behind a green dashboard"
+            ),
+            (
+                "Because method matching is exact, PUT, PATCH and DELETE "
+                "edits, the partner storefront's OPTIONS preflight and HEAD "
+                "checks match no rule and take Gateway-generated 404s that no "
+                "backend logs"
+            ),
+            (
+                "Checkout is viewable and orderable same-origin but editable "
+                "by nobody and unreachable from the partner storefront, while "
+                "both deployments' pods are Ready, /healthz and direct "
+                "in-cluster edits succeed, and the catalog route's complete "
+                "method enumeration works exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
