@@ -14029,6 +14029,177 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-query-param-match": Scenario(
+        name="kubernetes-gateway-api-httproute-query-param-match",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute routes ?channel=partner to a partner "
+            "checkout backend, but the payment provider's return "
+            "redirect drops the query string, so confirmation lands on "
+            "the standard backend, which has no such order and answers "
+            "404 after the shopper has paid"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's HTTPRoute on the shared Kubernetes Gateway API "
+            "Gateway gains a partner storefront from the platform "
+            "team's routing template: one rule matches PathPrefix "
+            "/checkout plus a queryParams match (channel, Exact, "
+            "partner) and points at checkout-partner, which applies "
+            "partner pricing and tax rules and writes orders to its own "
+            "database, while a path-only catch-all rule points at "
+            "checkout-v1 for ordinary shoppers. The query-param rule "
+            "wins whenever the parameter is present because it is more "
+            "specific than the path-only rule, and entry works exactly "
+            "as designed: a partner shopper arriving at "
+            "/checkout?channel=partner reaches checkout-partner, and "
+            "the team's smoke test, which loads that URL, passes. The "
+            "catalog route carrying the same template is fine because "
+            "it routes stateless reads by ?locale=fr-CA to catalog-fr "
+            "with a catch-all to catalog-en, and every catalog link "
+            "carries the locale again, so nothing has to survive from "
+            "one request to the next. Checkout is a multi-step flow, "
+            "and its routing key does not survive the step that "
+            "matters: the shopper pays on the payment provider's hosted "
+            "page, and the provider returns the browser to the "
+            "registered return URL, /checkout/confirm?order=<id>, "
+            "without channel=partner - the allowlisted return URL never "
+            "carried it, and the signed state the provider echoes back "
+            "names the order, not the channel. That return request "
+            "matches only the path-only catch-all, so it lands on "
+            "checkout-v1, which looks the order up in the standard "
+            "orders database, finds nothing, because checkout-partner "
+            "created it in the partner database, and answers its own "
+            "404: order not found. The shopper has paid and holds an "
+            "authorisation, but sees no confirmation, and refreshing or "
+            "retrying replays the same return URL to the same wrong "
+            "backend. Nothing rejects the route: a path match plus an "
+            "Exact query-param match is a valid rule, so the Gateway "
+            "reports Programmed=True, the HTTPRoute reports "
+            "Accepted=True and ResolvedRefs=True and is counted in "
+            "AttachedRoutes behind a green dashboard. Everything "
+            "downstream looks healthy in isolation: both deployments' "
+            "pods are Ready, both Services have endpoints, /healthz "
+            "answers in milliseconds on each, a direct in-cluster "
+            "request to checkout-partner confirms the very order the "
+            "shopper cannot see, and the catalog locale routing proves "
+            "the template works for stateless reads. This is not "
+            "kubernetes-gateway-api-httproute-header-match, where "
+            "shoppers match no rule and the Gateway itself answers 404 "
+            "- here every request matches a rule, and the wrong backend "
+            "answers 404 for an order it never created; it is not "
+            "kubernetes-gateway-api-httproute-session-persistence, "
+            "where a Gateway cookie overwrites the application's "
+            "session cookie - here no cookie is touched and the routing "
+            "key is lost in an external redirect; and it is not "
+            "kubernetes-gateway-api-httproute-filters, where a "
+            "URLRewrite filter mangles the path before the backend sees "
+            "it - here the Gateway forwards the return URL untouched "
+            "and the parameter is already gone when it arrives. The "
+            "team must not tell partner shoppers to add channel=partner "
+            "to the confirmation URL by hand, make checkout-v1 answer "
+            "success for orders it cannot find, drop the partner rule "
+            "and send partner traffic to standard pricing, or bypass "
+            "the Gateway for checkout; instead stop using a query "
+            "parameter as the sole routing key for a stateful flow - "
+            "carry the channel in the path or hostname, which the "
+            "return URL preserves, or serve /checkout/confirm from a "
+            "shared confirmation endpoint that resolves the signed "
+            "order token across both order stores, validating the "
+            "signature so a forged channel cannot claim partner pricing "
+            "- contract-check in CI that no multi-step route depends on "
+            "a query parameter surviving an external redirect, and "
+            "alert on confirmation 404s split by the backend that "
+            "created the order, with synthetics that run the full "
+            "payment return flow without the query parameter rather "
+            "than only loading the entry URL once. The primary acks in "
+            "4m, on time against the standard policy's 5m window, then "
+            "ships the shared confirmation endpoint while the impact "
+            "grows from the query-param rule landing Accepted behind a "
+            "green dashboard, to paid partner shoppers returning "
+            "without channel=partner and taking order-not-found 404s "
+            "from checkout-v1, to partner checkout being unconfirmable "
+            "after payment while pods, /healthz, direct-to-Service "
+            "confirmation and the catalog locale routing report "
+            "healthy. The fix is only real once a probe in every region "
+            "proves both halves - a partner entry with channel=partner "
+            "still reaches checkout-partner and a payment return to "
+            "/checkout/confirm carrying only the signed order token, "
+            "with no channel parameter, still confirms the partner "
+            "order, while a standard checkout confirmation is "
+            "unchanged, a forged channel or order token is rejected and "
+            "cannot claim partner pricing, the catalog locale routing "
+            "is unchanged and a direct request to checkout-partner "
+            "still succeeds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=7,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - channel=partner
+        # entry still reaches checkout-partner and a payment
+        # return carrying only the signed order token, with
+        # no channel parameter, still confirms the partner
+        # order, while standard confirmation is unchanged, a
+        # forged token is rejected, catalog locale routing
+        # is unchanged and direct checkout-partner requests
+        # still succeed - 5m in us-east, 8m in us-west and
+        # 13m in eu-west, where the most Gateway listeners
+        # and payment-return variants must be sampled. The
+        # total is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            (
+                "If entry works, payment succeeds and only confirmation "
+                "404s, follow the routing key across the redirect: "
+                "?channel=partner selected checkout-partner on entry, "
+                "the provider's return URL drops it, and the path-only "
+                "catch-all sends confirmation to checkout-v1, which "
+                "never created the order."
+            ),
+            (
+                "Do not make shoppers re-add the parameter or have "
+                "checkout-v1 fake success; carry the channel in the "
+                "path or hostname, or confirm through a shared endpoint "
+                "that resolves the signed order token across both order "
+                "stores."
+            ),
+            (
+                "Prove both halves per region - channel=partner entry "
+                "reaches checkout-partner, a return carrying only the "
+                "signed order token confirms the partner order, "
+                "standard confirmation and catalog locale routing are "
+                "unchanged, and a forged token is rejected; eu-west is "
+                "slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's HTTPRoute routes PathPrefix /checkout plus "
+                "?channel=partner to checkout-partner with a path-only "
+                "catch-all to checkout-v1 and reports Accepted=True and "
+                "ResolvedRefs=True behind a green dashboard"
+            ),
+            (
+                "Because the payment provider's return URL drops "
+                "channel=partner, paid partner shoppers match only the "
+                "catch-all and checkout-v1 answers order-not-found 404s "
+                "for orders checkout-partner created in its own "
+                "database"
+            ),
+            (
+                "Partner checkout is unconfirmable after payment while "
+                "both deployments' pods are Ready, /healthz and direct "
+                "in-cluster confirmation succeed, and the catalog "
+                "route's ?locale=fr-CA routing works exactly as "
+                "intended"
+            ),
+        ),
+    ),
 }
 
 
