@@ -12944,6 +12944,167 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-timeouts": Scenario(
+        name="kubernetes-gateway-api-httproute-timeouts",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute sets timeouts.backendRequest to "
+            "800ms, copied from a fast internal-service template, "
+            "while a real charge takes seconds at the fraud check "
+            "and issuer, so the Gateway aborts every payment with "
+            "504 while the backend finishes the charge anyway and "
+            "shoppers retry into duplicate authorisations"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's payments HTTPRoute on the shared Kubernetes "
+            "Gateway API Gateway is given per-rule timeouts from the "
+            "platform team's internal-service template: "
+            "timeouts.request is a generous 10s, but "
+            "timeouts.backendRequest is 800ms, sized for the fast "
+            "catalog and pricing services the template was written "
+            "for. The two fields are not interchangeable: request "
+            "bounds the whole request as the client sees it, while "
+            "backendRequest bounds each individual attempt the "
+            "Gateway makes to the backend, and a charge is not a "
+            "catalog lookup - payments-api calls a fraud check and "
+            "then the card issuer, so a healthy authorisation "
+            "routinely takes two to six seconds. Every real payment "
+            "therefore crosses the 800ms backend deadline while it "
+            "is still legitimately in flight, the Gateway gives up "
+            "on the attempt and answers the shopper 504 Gateway "
+            "Timeout, and nothing cancels the work downstream: the "
+            "issuer call completes and the card is authorised "
+            "anyway, orphaned from any order the shopper believes "
+            "failed. Shoppers do the obvious thing and retry, so "
+            "one basket collects two or three authorisations while "
+            "checkout reports failure. Nothing rejects the route: "
+            "800ms is a valid duration, so the Gateway reports "
+            "Programmed=True, the HTTPRoute reports Accepted=True "
+            "and ResolvedRefs=True and is counted in AttachedRoutes "
+            "behind a green dashboard. Everything downstream is "
+            "healthy: the payments pods are Ready, the Service has "
+            "endpoints, a direct in-cluster curl to the Service "
+            "completes a test charge in about three and a half "
+            "seconds because it bypasses the route's timeouts "
+            "entirely, /healthz answers in milliseconds, and the "
+            "catalog route carrying the same 800ms template value "
+            "serves fine because its backend really is that fast, "
+            "so only the one route whose backend is slow by nature "
+            "fails. This is not "
+            "kubernetes-gateway-api-httproute-backendref, where "
+            "ResolvedRefs=False with RefNotPermitted leaves no "
+            "permitted backend - here the backend resolves and is "
+            "reached on every request, the Gateway just stops "
+            "waiting for it; it is not "
+            "kubernetes-gateway-api-tlsroute or "
+            "kubernetes-gateway-api-grpcroute, where no request "
+            "ever matches the route - here every request matches "
+            "and is forwarded, then abandoned mid-flight; and it "
+            "is not retry-storm, where clients retry a failing "
+            "backend into collapse - here the backend is "
+            "succeeding, and the retries are manufactured by the "
+            "Gateway reporting failure for work that completed. "
+            "The team must not delete the timeouts or set them to "
+            "0s and let a genuinely hung backend hold shoppers "
+            "forever, raise only timeouts.request and leave the "
+            "800ms backendRequest that is actually firing, add "
+            "Gateway-level retries on the non-idempotent charge "
+            "POST, or bypass the Gateway for payments; instead set "
+            "backendRequest above the measured charge latency, "
+            "8s against a 10s request timeout, size route timeouts "
+            "from each backend's own latency SLO rather than a "
+            "shared template, contract-check in CI that no route's "
+            "backendRequest sits below its backend's p99, require "
+            "idempotency keys so a shopper retry replays the "
+            "original authorisation instead of creating a second "
+            "one, and alert on Gateway 504s split by route "
+            "alongside backend completions, with synthetics that "
+            "place a slow test-mode charge through the Gateway "
+            "rather than curling the Service. The primary acks in "
+            "3m, on time against the standard policy's 5m window, "
+            "then ships the corrected timeouts while the impact "
+            "grows from the route landing Accepted behind a green "
+            "dashboard, to every charge through the Gateway "
+            "answering 504 while the authorisation completes "
+            "downstream, to shoppers retrying into duplicate "
+            "authorisations while direct-to-Service checks report "
+            "healthy. The fix is only real once a probe in every "
+            "region proves both halves - a test-mode charge "
+            "against a slow issuer stub, taking about three and a "
+            "half seconds, completes through the Gateway with "
+            "exactly one authorisation, and an idempotent retry "
+            "of it creates no second one, while a backend that "
+            "genuinely hangs is still cut off at the 8s "
+            "backendRequest with a 504 rather than hanging "
+            "forever, and the fast catalog route is unchanged."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=26,
+        resolve_delay_min=10,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a slow test-mode
+        # charge through the Gateway completes with exactly
+        # one authorisation, while a genuinely hung backend
+        # is still cut off at the 8s backendRequest - 5m in
+        # us-east, 8m in us-west and 14m in eu-west, where
+        # the most Gateway listeners and issuer stubs must
+        # be sampled. The total is 27m, 18m more than the
+        # 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 14,
+        },
+        hints=(
+            (
+                "If the HTTPRoute is Accepted=True and "
+                "ResolvedRefs=True but payments answer 504 while "
+                "the backend logs completed charges, compare "
+                "timeouts.backendRequest against the backend's "
+                "real latency: it bounds each Gateway-to-backend "
+                "attempt, not the whole request, and 800ms is "
+                "below a healthy charge."
+            ),
+            (
+                "Do not delete the timeouts, raise only "
+                "timeouts.request, or retry the charge POST at "
+                "the Gateway; set backendRequest above the "
+                "measured p99, size it from the backend's own "
+                "latency SLO, and require idempotency keys."
+            ),
+            (
+                "Prove both halves per region - a slow test-mode "
+                "charge through the Gateway completes with "
+                "exactly one authorisation, while a hung backend "
+                "is still cut off at the 8s backendRequest; "
+                "eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's payments HTTPRoute lands with "
+                "timeouts.backendRequest at 800ms from a fast "
+                "internal-service template and reports "
+                "Accepted=True and ResolvedRefs=True behind a "
+                "green dashboard"
+            ),
+            (
+                "A healthy charge takes seconds at the fraud "
+                "check and issuer, so the Gateway aborts every "
+                "payment at 800ms with a 504 while the "
+                "authorisation completes downstream anyway, "
+                "orphaned from the order"
+            ),
+            (
+                "Shoppers retry payments they believe failed "
+                "and collect duplicate authorisations, while "
+                "the pods are Ready, direct in-cluster charges "
+                "succeed in seconds, and health checks that "
+                "bypass the route's timeouts report healthy"
+            ),
+        ),
+    ),
 }
 
 
