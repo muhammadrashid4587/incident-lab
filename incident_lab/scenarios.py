@@ -15665,6 +15665,193 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-gatewayclass-controllername": Scenario(
+        name="kubernetes-gateway-api-gatewayclass-controllername",
+        service="checkout-gateway",
+        title=(
+            "Checkout's Gateway is never programmed because its "
+            "GatewayClass controllerName was renamed to a value "
+            "no installed controller claims, so no controller "
+            "reconciles the class or Gateway while routes, pods "
+            "and the catalog Gateway all look healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system, whose gatewayClassName is "
+            "shop-shared. That GatewayClass is cluster-scoped "
+            "and its spec.controllerName is "
+            "shop.example.com/gateway-controller, the exact "
+            "string the installed gateway controller was "
+            "started with: controllerName is how a controller "
+            "knows a GatewayClass is its to reconcile, and a "
+            "controller only ever acts on classes naming "
+            "itself. A platform naming standardisation then "
+            "rewrites controllerName to "
+            "platform.example.com/gateway-controller-v2, on "
+            "the assumption that it is a descriptive label "
+            "recording who owns the class, like an annotation, "
+            "and that tidying it to the new platform domain "
+            "is cosmetic. It is not a label, it is an "
+            "address: no running controller claims the new "
+            "value, so shop-shared is reconciled by nobody. "
+            "kubectl apply and GitOps report success, because "
+            "the new value is a perfectly valid "
+            "domain-prefixed name, but the class stops "
+            "reporting fresh status and shared-gw is never "
+            "programmed again. That lands in the same window "
+            "as the scheduled proxy rollout, so as "
+            "shared-gw's proxy pods cycle their replacements "
+            "are never built, Programmed goes False, its "
+            "listeners stop serving, and every shopper "
+            "following the cart, email and ad links to "
+            "shop.example.com/checkout gets a connection "
+            "failure at the Gateway address before any "
+            "HTTPRoute is consulted. Catalog keeps loading "
+            "because its class catalog-shared still names "
+            "shop.example.com/gateway-controller, so the "
+            "same controller keeps programming it, which "
+            "proves DNS, TLS and the controller itself are "
+            "working and is exactly why the canary looked "
+            "safe. Everything downstream looks healthy in "
+            "isolation: checkout's HTTPRoute still reports "
+            "Accepted=True and ResolvedRefs=True against a "
+            "Gateway that is not serving, checkout-v1's pods "
+            "are Ready, its Service has endpoints, /healthz "
+            "answers in milliseconds, a direct in-cluster "
+            "request to /checkout succeeds by bypassing the "
+            "Gateway entirely, and checkout-v1 logs no error "
+            "for the lost shoppers because no request ever "
+            "reaches it. This is not "
+            "kubernetes-gateway-api-gatewayclass-"
+            "parametersref, where the class named the right "
+            "controller but its parametersRef named a "
+            "ConfigMap in no namespace and the controller "
+            "actively rejected it Accepted=False "
+            "InvalidParameters; here the parameters are "
+            "untouched and no controller rejects anything, "
+            "because no controller considers the class its "
+            "own, so the failure is silence rather than a "
+            "rejection. It is not kubernetes-gateway-api-"
+            "httproute-parentrefs, where the route detached "
+            "from a healthy Programmed Gateway; here the "
+            "route is fine and the Gateway itself is never "
+            "programmed. And it is not "
+            "kubernetes-gateway-api-listener-allowedroutes, "
+            "where a Programmed listener refused checkout's "
+            "routes; here no listener is ever programmed to "
+            "refuse anything. The team must not rename the "
+            "controller's own identity to match the typo and "
+            "orphan every other class it serves, point "
+            "shared-gw at catalog-shared and inherit "
+            "catalog's parameters and limits, install a "
+            "second controller claiming the new name just "
+            "to make the rename true, or bypass the Gateway "
+            "for checkout; instead restore controllerName "
+            "to shop.example.com/gateway-controller so the "
+            "installed controller claims the class again, "
+            "contract-check in CI that every GatewayClass "
+            "controllerName exactly matches a controller "
+            "actually installed in the cluster and that no "
+            "template rewrites it as a label, and alert on "
+            "any Gateway reporting Programmed=False and any "
+            "GatewayClass whose status stops updating, with "
+            "synthetics that enter checkout through the "
+            "Gateway exactly as the cart and email links do "
+            "rather than curling the Service. The primary "
+            "acks in 4m, on time against the standard "
+            "policy's 5m window, then restores the "
+            "controllerName while the impact grows from the "
+            "rename applying cleanly behind a green GitOps "
+            "dashboard, to the class being claimed by no "
+            "controller and the cycling proxies never being "
+            "reprogrammed, to checkout being unenterable "
+            "while catalog, the route's status, pods, "
+            "/healthz and direct-to-Service requests report "
+            "healthy. The fix is only real once a probe in "
+            "every region proves both halves - https "
+            "shop.example.com/checkout reaches checkout-v1 "
+            "through a Programmed shared-gw whose class "
+            "reports Accepted=True and catalog still loads, "
+            "while a probe GatewayClass naming "
+            "platform.example.com/gateway-controller-v2 "
+            "still gets no status from any controller and "
+            "a direct request to checkout-v1 still "
+            "succeeds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=22,
+        resolve_delay_min=7,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - https checkout
+        # reaches checkout-v1 through a Programmed shared-gw
+        # with the class Accepted=True and catalog still
+        # loads, while a probe class naming the renamed
+        # controllerName still gets no status - 5m in
+        # us-east, 8m in us-west and 12m in eu-west, where
+        # the most GatewayClasses must be sampled.
+        # The total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            (
+                "If checkout fails to connect at the Gateway "
+                "while catalog loads and direct-to-Service "
+                "requests succeed, read the GatewayClass "
+                "before the routes: a class whose status has "
+                "stopped updating and a Gateway stuck "
+                "Programmed=False mean no controller is "
+                "reconciling them."
+            ),
+            (
+                "Do not rename the controller or point "
+                "shared-gw at catalog-shared; controllerName "
+                "is an address, not a label - restore it to "
+                "the exact string the installed controller "
+                "claims, shop.example.com/gateway-controller."
+            ),
+            (
+                "Prove both halves per region - https "
+                "checkout reaches checkout-v1 through a "
+                "Programmed shared-gw with the class "
+                "Accepted=True and catalog still loads, "
+                "while a probe class naming the renamed "
+                "controllerName still gets no status; "
+                "eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A naming standardisation rewrites "
+                "shop-shared's controllerName to "
+                "platform.example.com/gateway-controller-v2 "
+                "and applies cleanly behind a green GitOps "
+                "dashboard, as if it were a label"
+            ),
+            (
+                "No installed controller claims the new "
+                "controllerName, so the class is reconciled "
+                "by nobody, its status stops updating, and "
+                "as shared-gw's proxies cycle on the "
+                "scheduled rollout their replacements are "
+                "never programmed while catalog, whose class "
+                "still names the real controller, keeps "
+                "loading"
+            ),
+            (
+                "Checkout is unenterable from every real "
+                "link while catalog loads normally, "
+                "checkout's HTTPRoute still reports "
+                "Accepted=True, and checkout-v1's pods are "
+                "Ready, /healthz and direct in-cluster "
+                "requests succeed exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
