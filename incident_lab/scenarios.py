@@ -13421,6 +13421,169 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-session-persistence": Scenario(
+        name="kubernetes-gateway-api-httproute-session-persistence",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute enables cookie-based session "
+            "persistence with sessionName 'session' from the "
+            "platform template, but checkout's own signed login "
+            "and cart cookie is also named 'session', so the "
+            "Gateway's affinity cookie overwrites it and every "
+            "shopper arrives logged out with an empty cart"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's HTTPRoute on the shared Kubernetes Gateway "
+            "API Gateway gains per-rule sessionPersistence from the "
+            "platform team's stateful-service template: type "
+            "CookieBased, sessionName 'session', cookieConfig "
+            "lifetimeType Permanent and an absoluteTimeout of 24h, "
+            "so the Gateway sets a 'session' cookie carrying its "
+            "own opaque backend-affinity token and pins each "
+            "shopper to one checkout pod. That name was never "
+            "free: checkout has always carried its signed login "
+            "and cart state in a cookie also named 'session', so "
+            "the Gateway's Set-Cookie overwrites the application's "
+            "cookie in the browser, and on the next request "
+            "checkout receives the Gateway's affinity token where "
+            "it expects its own signed session id, fails signature "
+            "validation, and treats the shopper as a brand-new "
+            "visitor - logged out, cart empty - then issues a "
+            "fresh application session that the Gateway overwrites "
+            "again on the way out, so no cart ever survives from "
+            "one page to the next. The catalog route carrying the "
+            "same template is fine because its application cookie "
+            "is named catalog_session, which the template's "
+            "'session' never collides with. Nothing rejects the "
+            "route: CookieBased persistence with a Permanent "
+            "cookie is a valid configuration, so the Gateway "
+            "reports Programmed=True, the HTTPRoute reports "
+            "Accepted=True and ResolvedRefs=True and is counted in "
+            "AttachedRoutes behind a green dashboard. Everything "
+            "downstream looks healthy in isolation: the checkout "
+            "pods are Ready, the Service has endpoints, /healthz "
+            "answers in milliseconds, a direct in-cluster request "
+            "carrying a real application 'session' cookie keeps "
+            "its cart because it bypasses the Gateway's "
+            "persistence cookie entirely, and the affinity itself "
+            "works exactly as configured - shoppers really are "
+            "pinned to one pod, they just arrive there as "
+            "strangers. This is not kubernetes-gateway-api-"
+            "httproute-filters, where a URLRewrite filter mangles "
+            "the path and the backend 404s - here every path is "
+            "correct and every response is 200, the state is what "
+            "is destroyed; it is not kubernetes-gateway-api-"
+            "httproute-retries, where the Gateway replays a "
+            "non-idempotent POST - here nothing is replayed, each "
+            "request is simply anonymous; and it is not "
+            "kubernetes-gateway-api-httproute-backendref, where "
+            "ResolvedRefs=False and no permitted backend exists - "
+            "here the backend is reached on every request with "
+            "the wrong cookie. The team must not rename the "
+            "application's session cookie and log out every "
+            "existing shopper while breaking partner integrations "
+            "that read it, strip sessionPersistence from every "
+            "route and lose affinity for the stateful services "
+            "the template exists for, teach checkout to accept "
+            "the Gateway's affinity token as a session id, or "
+            "bypass the Gateway for checkout; instead rename the "
+            "Gateway's persistence cookie on the checkout rule to "
+            "a name the application does not own, such as "
+            "gw-checkout-affinity, keep cookie-based persistence "
+            "only under names reserved for the Gateway, "
+            "contract-check in CI that no route's sessionName "
+            "matches a cookie its backend sets, and alert on "
+            "session-validation failures and empty-cart checkouts "
+            "split by route, with synthetics that build a cart "
+            "through the Gateway across two requests rather than "
+            "curling the Service once. The primary acks in 4m, on "
+            "time against the standard policy's 5m window, then "
+            "ships the corrected route while the impact grows "
+            "from the persistence cookie landing Accepted behind "
+            "a green dashboard, to the Gateway's 'session' cookie "
+            "overwriting checkout's own and emptying every cart, "
+            "to shoppers unable to check out at all while pods, "
+            "/healthz, direct-to-Service requests and the catalog "
+            "route report healthy. The fix is only real once a "
+            "probe in every region proves both halves - a shopper "
+            "session built through the Gateway keeps its login "
+            "and cart across requests while the affinity cookie "
+            "travels under its own gw-checkout-affinity name and "
+            "still pins to one pod, while the catalog route's "
+            "persistence is unchanged and a forged application "
+            "'session' cookie is still rejected instead of being "
+            "trusted."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=24,
+        resolve_delay_min=8,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - login and cart
+        # survive across requests through the Gateway under a
+        # distinct affinity cookie name, while catalog
+        # persistence is unchanged and a forged application
+        # session cookie is still rejected - 7m in us-east,
+        # 8m in us-west and 11m in eu-west, where the most
+        # Gateway listeners and cookie variants must be
+        # sampled. The total is 26m, 17m more than the 9m
+        # default.
+        verify_delay_min_by_region={
+            "us-east": 7, "us-west": 8, "eu-west": 11,
+        },
+        hints=(
+            (
+                "If shoppers arrive logged out with empty carts "
+                "while the route is Accepted=True and every "
+                "response is 200, compare cookie names: a "
+                "sessionPersistence sessionName of 'session' "
+                "means the Gateway's affinity cookie is "
+                "overwriting checkout's own signed session cookie "
+                "in the browser."
+            ),
+            (
+                "Do not rename the application cookie, strip "
+                "persistence everywhere, or accept the affinity "
+                "token as a session id; rename the Gateway "
+                "persistence cookie to a Gateway-owned name such "
+                "as gw-checkout-affinity and contract-check "
+                "sessionName against backend cookie names in CI."
+            ),
+            (
+                "Prove both halves per region - login and cart "
+                "survive across requests through the Gateway "
+                "while affinity still pins under its own cookie "
+                "name, catalog persistence is unchanged and a "
+                "forged session cookie is still rejected; "
+                "eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's HTTPRoute lands with cookie-based "
+                "sessionPersistence, sessionName 'session', from "
+                "a stateful-service template and reports "
+                "Accepted=True and ResolvedRefs=True behind a "
+                "green dashboard"
+            ),
+            (
+                "The Gateway's affinity cookie overwrites "
+                "checkout's own signed 'session' cookie in the "
+                "browser, so every next request fails session "
+                "validation and the shopper arrives logged out "
+                "with an empty cart"
+            ),
+            (
+                "Shoppers cannot check out at all while the pods "
+                "are Ready, /healthz and direct in-cluster "
+                "requests carrying a real session cookie succeed, "
+                "and the catalog route's persistence works "
+                "exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
