@@ -13105,6 +13105,176 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-retries": Scenario(
+        name="kubernetes-gateway-api-httproute-retries",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute copies a retries policy meant "
+            "for idempotent catalog GETs - attempts 4 on 502, "
+            "503 and 504 - onto the non-idempotent charge "
+            "POST, so when a response is lost after the issuer "
+            "authorises, the Gateway silently replays the "
+            "charge and one basket collects several "
+            "authorisations"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's payments HTTPRoute on the shared "
+            "Kubernetes Gateway API Gateway is given per-rule "
+            "retries from the platform team's read-path "
+            "template: retries.attempts 4, retries.codes "
+            "[502, 503, 504] and a 100ms backoff, written for "
+            "idempotent catalog and pricing GETs where "
+            "replaying a request is free. The charge rule it "
+            "lands on is not a read: POST /charge is "
+            "non-idempotent, payments-api sends no idempotency "
+            "key the issuer deduplicates on, and a 502 or 504 "
+            "from the Gateway says only that no usable "
+            "response came back, not that no charge happened. "
+            "When a connection resets or a response is lost "
+            "after the issuer has authorised the card but "
+            "before payments-api can answer, the Gateway sees "
+            "a retryable code and does exactly what it was "
+            "told: it replays the same POST, up to four "
+            "attempts in all, and each replay that reaches "
+            "the issuer creates a fresh authorisation for "
+            "the same basket, all behind the one response "
+            "the shopper eventually sees. During a partial "
+            "payments outage the same policy multiplies load "
+            "as well, turning every shopper request into as "
+            "many as four backend attempts against the pods "
+            "that are already struggling. Nothing rejects "
+            "the route: attempts and codes are valid values, "
+            "so the Gateway reports Programmed=True, the "
+            "HTTPRoute reports Accepted=True and "
+            "ResolvedRefs=True and is counted in "
+            "AttachedRoutes behind a green dashboard. "
+            "Everything downstream looks healthy in isolation: "
+            "the payments pods are Ready, the Service has "
+            "endpoints, a direct in-cluster curl places one "
+            "test charge and gets one authorisation because "
+            "it bypasses the route's retries entirely, "
+            "/healthz answers in milliseconds, and the "
+            "catalog route carrying the same template value "
+            "recovers from transient 503s exactly as "
+            "intended because its GETs really are idempotent, "
+            "so only the one route whose request must never "
+            "be replayed fails. This is not "
+            "kubernetes-gateway-api-httproute-timeouts, where "
+            "an 800ms backendRequest makes the Gateway report "
+            "504 for a charge that completes and the shopper "
+            "retries - here the Gateway itself replays the "
+            "POST before the shopper sees anything; it is not "
+            "retry-storm, where clients retry a failing "
+            "backend into collapse - here a single client "
+            "request is multiplied by the Gateway; and it is "
+            "not kubernetes-gateway-api-httproute-backendref, "
+            "where no permitted backend exists - here the "
+            "backend is reached again and again. The team "
+            "must not raise attempts or widen codes to ride "
+            "out the outage, keep retries on the charge POST "
+            "and rely on shoppers or support to void the "
+            "duplicates, strip retries from every route and "
+            "lose the read path's recovery, or bypass the "
+            "Gateway for payments; instead remove retries "
+            "from the non-idempotent charge rule (or set "
+            "attempts to 1, the original try with no replay), "
+            "keep bounded retries only on idempotent methods, "
+            "require an idempotency key that payments-api "
+            "stores and deduplicates on before any charge "
+            "retry is even considered, contract-check in CI "
+            "that no route with retries matches a "
+            "non-idempotent method without that key, and "
+            "alert on Gateway attempts per client request and "
+            "on duplicate authorisations per basket, with "
+            "synthetics that drop the response after a "
+            "test-mode authorisation through the Gateway "
+            "rather than curling the Service. The primary "
+            "acks in 4m, on time against the standard "
+            "policy's 5m window, then ships the corrected "
+            "route while the impact grows from the retries "
+            "landing Accepted behind a green dashboard, to a "
+            "lost response after authorisation being replayed "
+            "into duplicate charges, to shoppers finding "
+            "several holds for one basket while direct-to-"
+            "Service checks report healthy. The fix is only "
+            "real once a probe in every region proves both "
+            "halves - a test-mode charge whose response is "
+            "dropped after authorisation, sent through the "
+            "Gateway, produces exactly one authorisation and "
+            "no replayed POST in the backend log, while an "
+            "idempotent catalog GET that first answers 503 "
+            "still recovers on a Gateway retry, so the read "
+            "path keeps the resilience the template was for."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=27,
+        resolve_delay_min=11,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a charge whose
+        # response is dropped after authorisation is not
+        # replayed, while an idempotent GET still recovers
+        # from a 503 - 6m in us-east, 8m in us-west and 13m
+        # in eu-west, where the most Gateway listeners and
+        # issuer stubs must be sampled. The total is 27m,
+        # 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            (
+                "If one basket collects several authorisations "
+                "behind a single shopper response, count "
+                "Gateway attempts per client request and check "
+                "retries on the charge rule: a 502 or 504 "
+                "means no usable response came back, not that "
+                "no charge happened, and the Gateway replays "
+                "the non-idempotent POST anyway."
+            ),
+            (
+                "Do not raise attempts, widen codes, or strip "
+                "retries everywhere; remove them from the "
+                "charge POST, keep bounded retries on "
+                "idempotent methods only, and require a "
+                "deduplicated idempotency key before any "
+                "charge retry is considered."
+            ),
+            (
+                "Prove both halves per region - a charge "
+                "whose response is dropped after authorisation "
+                "produces exactly one authorisation through "
+                "the Gateway, while a catalog GET answering "
+                "503 still recovers on retry; eu-west is "
+                "slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's payments HTTPRoute lands with "
+                "retries.attempts 4 on 502, 503 and 504 from "
+                "an idempotent read-path template and reports "
+                "Accepted=True and ResolvedRefs=True behind a "
+                "green dashboard"
+            ),
+            (
+                "A response lost after the issuer authorises "
+                "looks retryable to the Gateway, so it "
+                "silently replays the non-idempotent charge "
+                "POST and each replay creates a fresh "
+                "authorisation for the same basket"
+            ),
+            (
+                "Shoppers find several holds for one basket "
+                "and a partial outage is multiplied into four "
+                "backend attempts per request, while the pods "
+                "are Ready, direct in-cluster charges produce "
+                "one authorisation, and health checks that "
+                "bypass the route's retries report healthy"
+            ),
+        ),
+    ),
 }
 
 
