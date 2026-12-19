@@ -13275,6 +13275,152 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-filters": Scenario(
+        name="kubernetes-gateway-api-httproute-filters",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute carries a URLRewrite filter from a "
+            "root-mounted-service template - ReplacePrefixMatch '/' on "
+            "the /checkout prefix - but payments-api mounts its routes "
+            "under that same /checkout context path, so the Gateway "
+            "rewrites POST /checkout/pay to /pay and the backend answers "
+            "its own 404 for every payment"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's payments HTTPRoute on the shared Kubernetes "
+            "Gateway API Gateway matches PathPrefix /checkout and names "
+            "payments-api as its backendRef, and the platform team's "
+            "route template adds a per-rule filter written for services "
+            "that serve at the root: filters type URLRewrite, urlRewrite "
+            "path type ReplacePrefixMatch with replacePrefixMatch '/', "
+            "stripping the public prefix before the request reaches the "
+            "backend. That is exactly right for the catalog route "
+            "carrying the same template, where /catalog/items is "
+            "rewritten to /items and the catalog service really does "
+            "mount its handlers at the root. Payments-api does not: it "
+            "mounts its handlers under the /checkout context path it has "
+            "always served, /checkout/pay, /checkout/refund and "
+            "/checkout/status, so the filter rewrites every payment to a "
+            "path the backend has never had - POST /checkout/pay arrives "
+            "as POST /pay - and payments-api itself answers 404, its "
+            "access log full of 404s for /pay, /refund and /status while "
+            "no request ever reaches a charge handler. Nothing rejects "
+            "the route: URLRewrite with ReplacePrefixMatch is a valid "
+            "filter on a PathPrefix match, so the Gateway reports "
+            "Programmed=True, the HTTPRoute reports Accepted=True and "
+            "ResolvedRefs=True and is counted in AttachedRoutes behind a "
+            "green dashboard. Everything downstream looks healthy in "
+            "isolation: the payments pods are Ready, the Service has "
+            "endpoints, /healthz answers in milliseconds because the "
+            "health handler really is at the root, a direct in-cluster "
+            "curl of /checkout/pay on the Service places a test charge "
+            "successfully because it bypasses the route's filters "
+            "entirely, and the catalog route proves the template works - "
+            "for a root-mounted backend - so only the one route whose "
+            "backend expects the prefix to survive fails, and it fails "
+            "with a 404 that looks like a missing route rather than a "
+            "rewritten one. This is not kubernetes-gateway-api-listener- "
+            "allowedroutes, where the route is Accepted=False and the "
+            "Gateway answers 404 without anything reaching a backend - "
+            "here the route is accepted and the backend's own 404 names "
+            "the rewritten path; it is not kubernetes-gateway-api- "
+            "httproute-backendref, where ResolvedRefs=False and no "
+            "permitted backend exists - here the backend is reached on "
+            "every request, just at the wrong path; and it is not "
+            "kubernetes-gateway-api-grpcroute, where a case-mismatched "
+            "method match means no RPC is ever forwarded - here every "
+            "request is forwarded, with its path mangled by the filter. "
+            "The team must not paper over it by aliasing every payments "
+            "handler at the root as well, so /pay and /checkout/pay drift "
+            "apart under two auth and routing configurations, change the "
+            "match to /pay and break the public /checkout URLs shoppers "
+            "and partners already call, strip URLRewrite from every route "
+            "and break the root-mounted services the template exists for, "
+            "or bypass the Gateway for payments; instead remove the "
+            "URLRewrite filter from the payments rule so the path reaches "
+            "payments-api exactly as matched, keep prefix stripping only "
+            "on routes whose backend is verified root-mounted, contract- "
+            "check in CI that each route's matched paths, after its "
+            "filters are applied, exist in the backend's own route table "
+            "or OpenAPI document, and alert on backend 404s split by "
+            "route and by the path the backend actually received, with "
+            "synthetics that pay through the Gateway rather than curling "
+            "the Service. The primary acks in 3m, on time against the "
+            "standard policy's 5m window, then ships the corrected route "
+            "while the impact grows from the filter landing Accepted "
+            "behind a green dashboard, to every payment being rewritten "
+            "to /pay and 404ing at the backend, to shoppers unable to pay "
+            "at all while direct-to-Service checks and the catalog route "
+            "report healthy. The fix is only real once a probe in every "
+            "region proves both halves - a test-mode payment sent through "
+            "the Gateway to /checkout/pay reaches payments-api still "
+            "addressed to /checkout/pay and completes with exactly one "
+            "authorisation, while the catalog route still strips /catalog "
+            "to /items and an unknown /checkout path still 404s at "
+            "payments-api instead of being forwarded somewhere it does "
+            "not belong."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=25,
+        resolve_delay_min=9,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a payment reaches
+        # payments-api still addressed to /checkout/pay, while
+        # the catalog prefix is still stripped and an unknown
+        # /checkout path still 404s - 6m in us-east, 8m in
+        # us-west and 12m in eu-west, where the most Gateway
+        # listeners and route variants must be sampled. The
+        # total is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 6, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            (
+                "If payments 404 while the route is Accepted=True and "
+                "ResolvedRefs=True, read the path in the backend's own "
+                "access log: /pay instead of /checkout/pay means a "
+                "URLRewrite ReplacePrefixMatch filter stripped a prefix "
+                "the backend mounts its handlers under."
+            ),
+            (
+                "Do not alias the handlers at the root, change the match, "
+                "or strip URLRewrite everywhere; remove the filter from "
+                "the payments rule, keep prefix stripping only for "
+                "verified root-mounted backends, and contract-check "
+                "filtered paths against the backend's route table in CI."
+            ),
+            (
+                "Prove both halves per region - a payment through the "
+                "Gateway reaches payments-api as /checkout/pay and "
+                "completes, while /catalog/items still rewrites to /items "
+                "and an unknown /checkout path still 404s; eu-west is "
+                "slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's payments HTTPRoute lands with a URLRewrite "
+                "ReplacePrefixMatch '/' filter from a root-mounted- "
+                "service template and reports Accepted=True and "
+                "ResolvedRefs=True behind a green dashboard"
+            ),
+            (
+                "Every payment is rewritten from /checkout/pay to /pay, a "
+                "path payments-api has never served, so the backend "
+                "answers its own 404 and no request reaches a charge "
+                "handler"
+            ),
+            (
+                "Shoppers cannot pay at all while the pods are Ready, "
+                "/healthz and direct in-cluster charges to /checkout/pay "
+                "succeed, and the catalog route strips its prefix exactly "
+                "as intended"
+            ),
+        ),
+    ),
 }
 
 
