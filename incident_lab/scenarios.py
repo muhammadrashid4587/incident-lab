@@ -13727,6 +13727,150 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-weighted-backendrefs": Scenario(
+        name="kubernetes-gateway-api-httproute-weighted-backendrefs",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute adds checkout-v2 as a weighted "
+            "backendRef with weight 5 for a 5% canary, but checkout-v1 "
+            "keeps its old sole-backend weight 1, and Gateway API "
+            "weights are relative proportions, so 5 of every 6 "
+            "requests go to the canary instead of 1 in 20"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's HTTPRoute on the shared Kubernetes Gateway API "
+            "Gateway starts a canary of checkout-v2, a build with a new "
+            "pricing path that has only been load-tested for a twentieth "
+            "of production traffic. The change adds a second backendRef, "
+            "checkout-v2 with weight 5, intending five percent, but "
+            "leaves the existing checkout-v1 backendRef at weight 1, "
+            "the value it carried when it was the only backend and its "
+            "weight therefore did not matter. Gateway API backendRef "
+            "weights are not percentages: they are relative proportions "
+            "normalised across the rule, so weight 5 against weight 1 "
+            "sends five sixths of requests, about 83%, to checkout-v2 "
+            "and only one sixth to checkout-v1. The catalog route "
+            "carrying the platform team's canary template is fine "
+            "because it sets both weights, catalog-v1 at 95 and "
+            "catalog-v2 at 5, so its normalised share really is 5%. "
+            "Checkout-v2, provisioned and load-tested for a 5% slice, "
+            "saturates under most of production: its latency climbs, "
+            "its connection pools and downstream pricing calls queue, "
+            "and shoppers time out or see stale prices, while the "
+            "minority of requests landing on checkout-v1 succeed, which "
+            "makes the failure look intermittent from any one shopper's "
+            "side. Nothing rejects the route: weights 1 and 5 are both "
+            "valid, so the Gateway reports Programmed=True, the "
+            "HTTPRoute reports Accepted=True and ResolvedRefs=True and "
+            "is counted in AttachedRoutes behind a green dashboard. "
+            "Everything downstream looks healthy in isolation: both "
+            "deployments' pods are Ready, both Services have endpoints, "
+            "/healthz answers in milliseconds on each, a direct "
+            "in-cluster request to checkout-v2 succeeds because one "
+            "request is not 83% of production, and the catalog canary "
+            "proves the template works when both weights are set. This "
+            "is not kubernetes-gateway-api-httproute-request-mirror, "
+            "where a copy of every request goes to a second backend "
+            "and both run - here each request goes to exactly one "
+            "backend, just the wrong one five times out of six; it is "
+            "not kubernetes-gateway-api-httproute-session-persistence, "
+            "where a cookie collision destroys state on the right "
+            "backend - here the state is fine and the traffic split is "
+            "wrong; and it is not "
+            "kubernetes-gateway-api-httproute-backendref, where "
+            "ResolvedRefs=False and no permitted backend exists - here "
+            "both backends resolve and both receive traffic, in the "
+            "wrong proportions. The team must not scale checkout-v2 up "
+            "to carry 83% of production and call the accident a "
+            "launch, set checkout-v2's weight to 0 and abandon the "
+            "canary the release needs, delete the second backendRef "
+            "and lose the gradual rollout, or bypass the Gateway for "
+            "checkout; instead set both weights explicitly so the "
+            "normalised share is the intended canary, checkout-v1 at "
+            "95 and checkout-v2 at 5, contract-check in CI that every "
+            "weighted rule's normalised backend shares match the "
+            "declared rollout percentages rather than reading a weight "
+            "as a percent, and alert on observed request share per "
+            "backendRef against its intended share, with synthetics "
+            "that sample enough requests through the Gateway to "
+            "measure the split rather than curling each Service once. "
+            "The primary acks in 4m, on time against the standard "
+            "policy's 5m window, then ships the corrected weights "
+            "while the impact grows from the 1-and-5 weights landing "
+            "Accepted behind a green dashboard, to five sixths of "
+            "shoppers landing on a canary provisioned for a twentieth "
+            "of traffic and timing out, to checkout failing for most "
+            "shoppers while pods, /healthz, direct-to-Service requests "
+            "and the catalog canary report healthy. The fix is only "
+            "real once a probe in every region proves both halves - "
+            "sampled requests through the Gateway split about 95/5 "
+            "between checkout-v1 and checkout-v2 and checkout-v2 "
+            "answers within its latency budget at that share, while "
+            "the catalog canary's 95/5 split is unchanged and a "
+            "direct request to checkout-v2 still succeeds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=27,
+        resolve_delay_min=9,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - sampled requests
+        # through the Gateway split about 95/5 and checkout-v2
+        # is within budget at that share, while the catalog
+        # canary is unchanged and direct checkout-v2 requests
+        # still succeed - 5m in us-east, 9m in us-west and 13m
+        # in eu-west, where the most Gateway listeners and
+        # backend shares must be sampled. The total is 27m,
+        # 18m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 9, "eu-west": 13,
+        },
+        hints=(
+            (
+                "If most shoppers fail while a minority succeed and the "
+                "route is Accepted=True, read the backendRef weights as "
+                "proportions, not percentages: checkout-v2 at weight 5 "
+                "against checkout-v1 left at weight 1 takes five sixths "
+                "of traffic, not 5%."
+            ),
+            (
+                "Do not scale the canary up to meet the accidental load, "
+                "zero its weight, or delete the second backendRef; set "
+                "both weights explicitly, 95 and 5, so the normalised "
+                "share is the intended canary."
+            ),
+            (
+                "Prove both halves per region - sampled requests through "
+                "the Gateway split about 95/5 with checkout-v2 inside its "
+                "latency budget at that share, the catalog canary is "
+                "unchanged and direct checkout-v2 requests still succeed; "
+                "eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "Checkout's HTTPRoute lands with checkout-v1 at weight 1 "
+                "and checkout-v2 at weight 5 for an intended 5% canary "
+                "and reports Accepted=True and ResolvedRefs=True behind "
+                "a green dashboard"
+            ),
+            (
+                "Because Gateway API weights are relative proportions, "
+                "five sixths of shoppers land on checkout-v2, which was "
+                "provisioned and load-tested for a twentieth of "
+                "production, and it saturates"
+            ),
+            (
+                "Checkout times out or serves stale prices for most "
+                "shoppers while both deployments' pods are Ready, "
+                "/healthz and direct in-cluster requests succeed, and "
+                "the catalog route's 95/5 canary works exactly as "
+                "intended"
+            ),
+        ),
+    ),
 }
 
 
