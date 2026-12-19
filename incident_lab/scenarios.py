@@ -15495,6 +15495,176 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-referencegrant-namespace": Scenario(
+        name="kubernetes-gateway-api-referencegrant-namespace",
+        service="checkout-gateway",
+        title=(
+            "Checkout's cross-namespace backendRef is refused "
+            "RefNotPermitted because the ReferenceGrant that "
+            "authorizes it was moved into the route's namespace "
+            "instead of living in the backend Service's "
+            "namespace, so the Gateway answers 500 while the "
+            "grant, route and backend all look present and "
+            "healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout's HTTPRoute lives in the checkout "
+            "namespace and attaches to the shared Kubernetes "
+            "Gateway API Gateway shared-gw, but its backendRef "
+            "crosses a namespace boundary to the checkout-v1 "
+            "Service in shop-prod, where the shared checkout "
+            "workload runs. A cross-namespace reference like "
+            "that is only permitted when the target namespace "
+            "opts in: a ReferenceGrant in shop-prod must allow "
+            "HTTPRoutes from checkout to reference Services "
+            "there (or checkout-v1 by name). That grant existed "
+            "and checkout worked. A GitOps ownership cleanup "
+            "then moves the grant into the checkout namespace "
+            "so it sits beside the route it authorizes, on the "
+            "assumption that a grant belongs with the object "
+            "asking for access. It is exactly backwards: a "
+            "ReferenceGrant is the target namespace's consent, "
+            "so the controller only looks for it in shop-prod, "
+            "and a grant in checkout consents to references "
+            "into checkout, which nobody is making. The move "
+            "applies cleanly, kubectl get referencegrant still "
+            "shows the grant with the right from and to, the "
+            "route still reports Accepted=True, but "
+            "ResolvedRefs flips to False with reason "
+            "RefNotPermitted and the Gateway answers every "
+            "shopper following the cart, email and ad links to "
+            "shop.example.com/checkout with a 500 it generates "
+            "itself, before any request reaches checkout-v1. "
+            "Catalog keeps loading because its route and "
+            "backend Service share a namespace, so no grant is "
+            "needed there at all, which proves DNS, TLS, the "
+            "Gateway and its listeners are fine. Everything "
+            "downstream looks healthy in isolation: "
+            "checkout-v1's pods in shop-prod are Ready, its "
+            "Service has endpoints, /healthz answers in "
+            "milliseconds, a direct in-cluster request to the "
+            "Service succeeds by bypassing reference "
+            "permission entirely, and checkout-v1 logs no "
+            "error for the lost shoppers because the Gateway "
+            "generates the 500 itself. This is not "
+            "kubernetes-gateway-api-httproute-backendref, "
+            "where no ReferenceGrant existed anywhere; here "
+            "the grant exists and reads correctly, it is just "
+            "in the one namespace where it grants nothing, "
+            "which is why the first checks keep passing. It "
+            "is not kubernetes-gateway-api-httproute-"
+            "parentrefs, where the route attached to no "
+            "Gateway; here the route attaches and is Accepted "
+            "and only its backend reference is refused. And "
+            "it is not kubernetes-gateway-api-listener-"
+            "allowedroutes, where the listener refused the "
+            "route itself; here the listener admits the route "
+            "and the refusal is at reference resolution. The "
+            "team must not widen the grant in checkout, move "
+            "the route into shop-prod to make the reference "
+            "same-namespace, copy the Service into checkout, "
+            "or grant every namespace access to every Service "
+            "in shop-prod to make the error go away; instead "
+            "put the ReferenceGrant back in shop-prod, scoped "
+            "to HTTPRoutes from checkout referencing "
+            "checkout-v1, delete the useless copy in checkout "
+            "so the next reader is not misled, contract-check "
+            "in CI that every cross-namespace backendRef has "
+            "a matching ReferenceGrant in the target "
+            "namespace, and alert on any HTTPRoute reporting "
+            "ResolvedRefs=False, with synthetics that enter "
+            "checkout through the Gateway exactly as the cart "
+            "and email links do. The primary acks in 3m, on "
+            "time against the standard policy's 5m window, "
+            "then restores the grant while the impact grows "
+            "from the cleanup applying cleanly with the grant "
+            "visibly present, to ResolvedRefs=False "
+            "RefNotPermitted and Gateway-generated 500s for "
+            "every real checkout link, to checkout being "
+            "unenterable while catalog, the route's Accepted "
+            "condition, pods, /healthz and direct-to-Service "
+            "requests report healthy. The fix is only real "
+            "once a probe in every region proves both halves "
+            "- https shop.example.com/checkout reaches "
+            "checkout-v1 through the Gateway with "
+            "ResolvedRefs=True and catalog still loads, while "
+            "a probe route whose grant sits only in its own "
+            "namespace still reports RefNotPermitted and a "
+            "direct request to checkout-v1 still succeeds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=20,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - https checkout
+        # reaches checkout-v1 through the Gateway with
+        # ResolvedRefs=True and catalog still loads, while a
+        # probe route whose grant sits only in its own
+        # namespace still reports RefNotPermitted - 4m in
+        # us-east, 7m in us-west and 11m in eu-west, where
+        # the most namespaces and grants must be sampled.
+        # The total is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            (
+                "If checkout takes Gateway-generated 500s while "
+                "catalog loads and direct-to-Service requests "
+                "succeed, read the route's ResolvedRefs "
+                "condition before the backend: RefNotPermitted "
+                "on a cross-namespace backendRef means the "
+                "target namespace has not consented, whatever "
+                "grants exist elsewhere."
+            ),
+            (
+                "Do not widen or move the route to dodge the "
+                "check; a ReferenceGrant is the target "
+                "namespace's consent and only counts where "
+                "the backend lives - put it back in shop-prod, "
+                "scoped to HTTPRoutes from checkout "
+                "referencing checkout-v1, and delete the copy "
+                "in checkout."
+            ),
+            (
+                "Prove both halves per region - https checkout "
+                "reaches checkout-v1 through the Gateway with "
+                "ResolvedRefs=True and catalog still loads, "
+                "while a probe route whose grant sits only in "
+                "its own namespace still reports "
+                "RefNotPermitted; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A GitOps ownership cleanup moves the "
+                "ReferenceGrant into the checkout namespace "
+                "beside the route it authorizes and applies "
+                "cleanly, with the grant still visible and "
+                "reading correctly"
+            ),
+            (
+                "The controller looks for consent only in "
+                "shop-prod, finds none, and flips the route "
+                "to ResolvedRefs=False RefNotPermitted, so "
+                "every cart, email and ad link takes a "
+                "Gateway-generated 500 while catalog, whose "
+                "backend shares its route's namespace, keeps "
+                "loading"
+            ),
+            (
+                "Checkout is unenterable from every real link "
+                "while catalog loads normally, the route "
+                "still reports Accepted=True, and "
+                "checkout-v1's pods are Ready, /healthz and "
+                "direct in-cluster requests succeed exactly "
+                "as intended"
+            ),
+        ),
+    ),
 }
 
 

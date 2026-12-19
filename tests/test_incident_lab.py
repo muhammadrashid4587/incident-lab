@@ -33138,6 +33138,146 @@ class TestKubernetesGatewayApiGatewayClassParametersRefScenario(
         self.assertIn("82/100", out)
 
 
+
+class TestKubernetesGatewayApiReferenceGrantNamespaceScenario(
+        unittest.TestCase):
+    """kubernetes-gateway-api-referencegrant-namespace: the
+    ReferenceGrant authorizing checkout's cross-namespace
+    backendRef is moved into the route's namespace, where it
+    consents to nothing, instead of living in the backend
+    Service's namespace.
+
+    Distinct from kubernetes-gateway-api-httproute-backendref
+    (no grant existed anywhere; here it exists and reads
+    correctly, in the wrong namespace), from
+    kubernetes-gateway-api-httproute-parentrefs (the route
+    attached to no Gateway; here it is Accepted and only its
+    backend reference is refused) and from
+    kubernetes-gateway-api-listener-allowedroutes (the
+    listener refused the route; here it admits it).
+
+    The primary acks on time in 3m, mitigates in 20m and
+    scores 96, burning 53.2% of the monthly error budget.
+    Per-region verification costs 22m (4/7/11), so mitigation
+    lands at 45m, the score drops to 85 and the burn reaches
+    104.2%.
+    """
+
+    NAME = ("kubernetes-gateway-api-referencegrant-"
+            "namespace")
+
+    def test_referencegrant_namespace_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 22)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+        # The permission logic at the heart of the incident:
+        # a ReferenceGrant only counts in the target
+        # (backend) namespace, where it records that
+        # namespace's consent to be referenced from the
+        # route's namespace.
+        def permitted(route_ns, backend_ns, grants):
+            if route_ns == backend_ns:
+                return True
+            return (backend_ns, route_ns) in grants
+
+        # Before the cleanup: grant in shop-prod, the
+        # backend's namespace, allowing routes from checkout.
+        self.assertTrue(permitted(
+            "checkout", "shop-prod",
+            {("shop-prod", "checkout")}))
+        # After the move: the same grant now lives in
+        # checkout, so it consents to references into
+        # checkout and the real reference is refused.
+        self.assertFalse(permitted(
+            "checkout", "shop-prod",
+            {("checkout", "checkout")}))
+        # Catalog needs no grant: same namespace.
+        self.assertTrue(permitted("catalog", "catalog", set()))
+        # A grant in shop-prod for a different source
+        # namespace does not help checkout either.
+        self.assertFalse(permitted(
+            "checkout", "shop-prod",
+            {("shop-prod", "catalog")}))
+
+    def test_unverified_scores_96(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 23)
+        self.assertEqual(score.time_to_resolve_min, 29)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.verify_delay_min, 0)
+        self.assertEqual(score.points, 96)
+        self.assertEqual(score.downtime_min, 23)
+        self.assertEqual(score.error_budget_burn_pct, 53.2)
+
+    def test_verified_per_region_scores_85(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 22)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(7, "us-east"), (14, "us-west"),
+             (25, "eu-west")])
+        self.assertEqual(score.time_to_mitigate_min, 45)
+        self.assertEqual(score.time_to_resolve_min, 51)
+        self.assertEqual(score.points, 85)
+        self.assertEqual(score.error_budget_burn_pct, 104.2)
+
+    def test_default_cost_run_scores_92(self):
+        default = replace(
+            get(self.NAME), verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(result.score.time_to_mitigate_min, 32)
+        self.assertEqual(result.score.points, 92)
+        self.assertEqual(result.score.error_budget_burn_pct, 74.1)
+
+    def test_template_round_trips_referencegrant_namespace(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump({"scenarios": {self.NAME: data}}, handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_cli_runs_referencegrant_namespace(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("96/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     22m "
+            "(us-east 4m, us-west 7m, eu-west 11m)", out)
+        self.assertIn("85/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -34359,7 +34499,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.183.0", text)
+        self.assertIn("Generated by incident-lab 0.184.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -34562,7 +34702,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.183.0")
+                         "incident-lab 0.184.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -35223,7 +35363,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.183.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.184.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
