@@ -15316,6 +15316,185 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-gatewayclass-parametersref": Scenario(
+        name="kubernetes-gateway-api-gatewayclass-parametersref",
+        service="checkout-gateway",
+        title=(
+            "The shared Gateway's GatewayClass loses the namespace on "
+            "its parametersRef to the gateway-system ConfigMap, so the "
+            "cluster-scoped class points at no referent, is rejected "
+            "Accepted=False InvalidParameters, and checkout's Gateway "
+            "is never programmed while backends stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared Kubernetes "
+            "Gateway API Gateway shared-gw in gateway-system, whose "
+            "gatewayClassName is shop-shared. That GatewayClass is "
+            "cluster-scoped and names the controller in controllerName, "
+            "and because this implementation needs configuration of its "
+            "own it also carries a parametersRef - group "", kind "
+            "ConfigMap, name shared-gw-params, namespace gateway-system "
+            "- pointing at the ConfigMap that holds the proxy replica "
+            "count, access-log format and TLS policy the controller "
+            "builds every Gateway of the class from. A platform GitOps "
+            "template cleanup strips namespace from every *Ref it "
+            "renders, on the assumption that a cluster-scoped object's "
+            "references are cluster-scoped too and that any namespace "
+            "on one is redundant decoration. For a parametersRef that "
+            "is exactly backwards: the namespace is required when the "
+            "referent is namespace-scoped and must be unset only when "
+            "the referent is cluster-scoped, and a GatewayClass has no "
+            "namespace of its own for an omitted one to default to, so "
+            "the stripped reference names a ConfigMap in no namespace "
+            "at all and the referent cannot be found. kubectl apply and "
+            "GitOps both report success, because namespace is optional "
+            "in the schema - it has to be, for cluster-scoped referents "
+            "- but the controller rejects the class: shop-shared flips "
+            "to Accepted=False with reason InvalidParameters, and a "
+            "Gateway whose class is not accepted is not programmed. "
+            "That lands in the same window as the scheduled proxy "
+            "rollout, so as shared-gw's proxy pods cycle their "
+            "replacements are never built from the parameters the "
+            "controller can no longer read, the Gateway's Programmed "
+            "condition goes False, its listeners stop serving, and "
+            "every shopper following the cart, email and ad links to "
+            "shop.example.com/checkout gets a connection failure at the "
+            "Gateway address before any HTTPRoute is even consulted. "
+            "The catalog Gateway keeps loading because its class, "
+            "catalog-shared, references a cluster-scoped parameters "
+            "object that correctly carries no namespace, so the same "
+            "template left it untouched - which proves DNS, the "
+            "controller itself and the template rollout are all "
+            "working, and is exactly why the canary looked safe. "
+            "Everything downstream looks healthy in isolation: "
+            "checkout's HTTPRoute still reports Accepted=True and "
+            "ResolvedRefs=True against a Gateway that is not serving, "
+            "checkout-v1's pods are Ready, its Service has endpoints, "
+            "/healthz answers in milliseconds, a direct in-cluster "
+            "request to /checkout succeeds by bypassing the Gateway "
+            "entirely, the ConfigMap shared-gw-params still exists "
+            "untouched in gateway-system, and checkout-v1 logs no error "
+            "for the lost shoppers because no request ever reaches it. "
+            "This is not kubernetes-gateway-api-httproute-parentrefs, "
+            "where a stripped parentRef namespace defaulted to the "
+            "route's own namespace and the route detached from a "
+            "healthy, Programmed Gateway with NoMatchingParent - here "
+            "there is no default namespace to fall back to, the route "
+            "is fine, and it is the class, and therefore the Gateway "
+            "itself, that is rejected; it is not "
+            "kubernetes-gateway-api-httproute-backendref, where the "
+            "route's backendRef crossed namespaces without a "
+            "ReferenceGrant and failed RefNotPermitted on an otherwise "
+            "serving Gateway - here no route reference is involved and "
+            "nothing is serving to answer 500; and it is not "
+            "kubernetes-gateway-api-listener-allowedroutes, where a "
+            "Programmed Gateway's listener refused checkout's routes - "
+            "here no listener is ever programmed to refuse anything. "
+            "The team must not delete the parametersRef so the class is "
+            "accepted with implementation defaults and silently loses "
+            "the replica count, log format and TLS policy the ConfigMap "
+            "carried, move or copy the ConfigMap into checkout or "
+            "another namespace to meet a guessed default, convert the "
+            "parameters to a cluster-scoped object just to make the "
+            "stripped template valid, point shared-gw at catalog-shared "
+            "and inherit catalog's parameters, or bypass the Gateway "
+            "for checkout; instead restore namespace gateway-system on "
+            "the parametersRef so it names the ConfigMap again, "
+            "contract-check in CI that every parametersRef to a "
+            "namespace-scoped kind carries a namespace and every one to "
+            "a cluster-scoped kind carries none, and that no template "
+            "strips namespace from a *Ref without knowing the "
+            "referent's scope, and alert on any GatewayClass reporting "
+            "Accepted=False and any Gateway reporting Programmed=False, "
+            "with synthetics that enter checkout through the Gateway "
+            "exactly as the cart and email links do rather than curling "
+            "the Service. The primary acks in 4m, on time against the "
+            "standard policy's 5m window, then restores the namespace "
+            "while the impact grows from the template cleanup applying "
+            "cleanly behind a green GitOps dashboard, to the class "
+            "being rejected InvalidParameters and the cycling proxies "
+            "never being reprogrammed, to checkout being unenterable "
+            "while catalog, the route's status, pods, /healthz and "
+            "direct-to-Service requests report healthy. The fix is only "
+            "real once a probe in every region proves both halves - "
+            "https shop.example.com/checkout reaches checkout-v1 "
+            "through a Programmed shared-gw whose class reports "
+            "Accepted=True and catalog still loads, while a probe "
+            "GatewayClass whose parametersRef still omits the namespace "
+            "still reports InvalidParameters, a probe naming the "
+            "ConfigMap in the wrong namespace is still rejected, and a "
+            "direct request to checkout-v1 still succeeds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=23,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - https checkout
+        # reaches checkout-v1 through a Programmed shared-gw
+        # with the class Accepted=True and catalog still
+        # loads, while a probe class whose parametersRef
+        # still omits the namespace still reports
+        # InvalidParameters - 5m in us-east, 8m in us-west
+        # and 12m in eu-west, where the most GatewayClasses
+        # and parameters objects must be sampled. The total
+        # is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+            (
+                "If checkout cannot connect at the Gateway while "
+                "catalog loads, the route still reports Accepted and "
+                "direct-to-Service requests succeed, read the "
+                "GatewayClass status before the route: Accepted=False "
+                "InvalidParameters means the controller cannot resolve "
+                "the class's parametersRef, so no Gateway of that class "
+                "is programmed."
+            ),
+            (
+                "Do not delete parametersRef to get the class accepted "
+                "on defaults, and do not move the ConfigMap to a "
+                "guessed namespace; a GatewayClass is cluster-scoped, "
+                "so an omitted namespace defaults nowhere - restore "
+                "namespace gateway-system on the reference to the "
+                "namespace-scoped ConfigMap."
+            ),
+            (
+                "Prove both halves per region - https checkout reaches "
+                "checkout-v1 through a Programmed shared-gw with the "
+                "class Accepted=True and catalog still loads, while a "
+                "probe class omitting the namespace still reports "
+                "InvalidParameters and direct-to-Service still "
+                "succeeds; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A GitOps template cleanup strips namespace from every "
+                "rendered *Ref and applies cleanly behind a green "
+                "dashboard, while shop-shared's parametersRef now names "
+                "its gateway-system ConfigMap in no namespace at all"
+            ),
+            (
+                "The controller rejects shop-shared with Accepted=False "
+                "InvalidParameters, so as shared-gw's proxy pods cycle "
+                "on the scheduled rollout their replacements are never "
+                "programmed and every cart, email and ad link fails to "
+                "connect at the Gateway while catalog, on a "
+                "cluster-scoped parameters object, keeps loading"
+            ),
+            (
+                "Checkout is unenterable from every real link while the "
+                "catalog Gateway loads normally, checkout's HTTPRoute "
+                "still reports Accepted=True, and checkout-v1's pods "
+                "are Ready, /healthz and direct in-cluster requests "
+                "succeed exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
