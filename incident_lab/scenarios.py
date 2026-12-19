@@ -12499,6 +12499,155 @@ SCENARIOS = {
             "synthetics keep reporting green",
         ),
     ),
+    "kubernetes-gateway-api-listener-allowedroutes": Scenario(
+        name="kubernetes-gateway-api-listener-allowedroutes",
+        service="checkout-gateway",
+        title=(
+            "The shared Gateway's listener only allows routes from "
+            "namespaces labelled gateway-access=shared, but that "
+            "label was put on checkout's Deployment instead of its "
+            "namespace, so the checkout HTTPRoute is "
+            "NotAllowedByListeners and every payment answers 404 "
+            "while the Gateway, pods and Service stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout is migrated onto the platform team's shared "
+            "Kubernetes Gateway API Gateway, which lives in the "
+            "gateway-system namespace, while checkout's HTTPRoute "
+            "lives in the checkout namespace and attaches through "
+            "parentRefs. That cross-namespace attachment is not "
+            "automatic: each Gateway listener carries allowedRoutes, "
+            "which decides which namespaces may attach routes to it, "
+            "and during the migration the platform team tightens the "
+            "HTTPS listener from namespaces.from=All to "
+            "namespaces.from=Selector with a selector matching "
+            "gateway-access=shared, so only onboarded namespaces can "
+            "attach. The onboarding change is meant to label the "
+            "checkout namespace, but the label is applied to "
+            "checkout's Deployment instead - an easy mistake in a "
+            "kustomize patch that targets the wrong kind - and a "
+            "namespace selector matches labels on the Namespace "
+            "object itself, not on anything running inside it. So the "
+            "Gateway reports Programmed=True, the listener is healthy "
+            "and other namespaces' routes keep serving, but "
+            "checkout's HTTPRoute gets Accepted=False with reason "
+            "NotAllowedByListeners, the listener's AttachedRoutes "
+            "count never includes it, and the data plane has no route "
+            "for checkout's hostname, so every payment through the "
+            "Gateway answers 404 without reaching a pod. Everything "
+            "downstream is healthy: the checkout pods are Ready, the "
+            "Service has endpoints, a direct in-cluster curl to the "
+            "Service succeeds, the route's own rules and backendRefs "
+            "are valid and would resolve if the route were allowed to "
+            "attach, and service-level synthetics that bypass the "
+            "Gateway stay green, so the migration dashboard shows a "
+            "programmed Gateway and a healthy service while shoppers "
+            "cannot pay. This is not kubernetes-gateway-api-"
+            "httproute-backendref, where the route is Accepted but "
+            "ResolvedRefs=False with RefNotPermitted because a cross-"
+            "namespace backendRef lacks a ReferenceGrant in the "
+            "target namespace - here the route never attaches to the "
+            "listener at all, so its backendRefs are never even "
+            "evaluated; it is not load-balancer-ingress-outage, where "
+            "a bad rule sends traffic to the wrong place - here there "
+            "is no rule in the data plane to send it anywhere; and it "
+            "is not kubernetes-network-policy-deny-all, where packets "
+            "to healthy pods are dropped by policy - here no packet "
+            "is ever sent to a pod, the request dies at route "
+            "selection. The team must not set namespaces.from back to "
+            "All and let every namespace attach routes to the shared "
+            "listener, move the HTTPRoute into gateway-system where "
+            "checkout has no business writing, move the Gateway into "
+            "checkout and break every other tenant, or label every "
+            "namespace gateway-access=shared to make the selector "
+            "meaningless; instead put the gateway-access=shared label "
+            "on the checkout Namespace object itself, manage "
+            "namespace labels and the listener selector together in "
+            "GitOps, add a CI check that every namespace named in a "
+            "route's parentRefs carries the labels the target "
+            "listener's allowedRoutes selector requires, and alert on "
+            "Accepted=False with NotAllowedByListeners and on "
+            "AttachedRoutes dropping, with synthetics that pay "
+            "through the Gateway rather than curling the Service. The "
+            "primary acks in 4m, on time against the standard "
+            "policy's 5m window, then ships the namespace label while "
+            "the impact grows from the selector tightening landing "
+            "behind a green dashboard, to the checkout route detached "
+            "and payments answering 404 at the Gateway, to checkout "
+            "unable to take money while direct-to-Service checks "
+            "report healthy. The fix is only real once a probe in "
+            "every region proves both halves - a payment through the "
+            "Gateway completes with the route Accepted=True and "
+            "counted in AttachedRoutes, while an HTTPRoute from a "
+            "namespace without the gateway-access=shared label is "
+            "still NotAllowedByListeners and no other listener is "
+            "opened to all namespaces."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=25,
+        resolve_delay_min=10,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - a payment through
+        # the Gateway completes with Accepted=True and the
+        # route counted in AttachedRoutes, while a route from
+        # an unlabelled namespace is still
+        # NotAllowedByListeners - 5m in us-east, 8m in
+        # us-west and 13m in eu-west, where the most Gateway
+        # listeners and namespaces must be sampled. The total
+        # is 26m, 17m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 13,
+        },
+        hints=(
+            (
+                "If the Gateway is Programmed and the pods and Service "
+                "are healthy but payments 404 at the Gateway, read the "
+                "HTTPRoute's parent status before the route rules: "
+                "Accepted=False with NotAllowedByListeners means the "
+                "listener's allowedRoutes never let the route attach, so "
+                "its backendRefs were never evaluated."
+            ),
+            (
+                "Do not set namespaces.from back to All, move the route "
+                "into the Gateway's namespace, or label every namespace; "
+                "put the gateway-access=shared label on the checkout "
+                "Namespace object itself - a namespace selector matches "
+                "the Namespace, not the Deployment inside it."
+            ),
+            (
+                "Prove both halves per region - a payment through the "
+                "Gateway completes with Accepted=True and the route "
+                "counted in AttachedRoutes, while a route from an "
+                "unlabelled namespace is still NotAllowedByListeners; eu-"
+                "west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "The platform team tightens the shared Gateway listener's "
+                "allowedRoutes from namespaces.from=All to a selector "
+                "matching gateway-access=shared, but the label lands on "
+                "checkout's Deployment instead of its Namespace, behind a "
+                "green migration dashboard"
+            ),
+            (
+                "Checkout's HTTPRoute reports Accepted=False with "
+                "NotAllowedByListeners, the listener's AttachedRoutes "
+                "never includes it, and every payment through the Gateway "
+                "answers 404 without reaching a pod while other "
+                "namespaces' routes keep serving"
+            ),
+            (
+                "Checkout cannot take money through the Gateway while its "
+                "pods are Ready, its Service answers direct in-cluster "
+                "curls, and service-level synthetics that bypass the "
+                "Gateway keep reporting healthy"
+            ),
+        ),
+    ),
 }
 
 
