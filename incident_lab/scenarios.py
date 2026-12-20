@@ -15852,6 +15852,194 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-gatewayclass-description": Scenario(
+        name="kubernetes-gateway-api-gatewayclass-description",
+        service="checkout-gateway",
+        title=(
+            "Checkout's GatewayClass is deleted by orphan "
+            "cleanup after a template strips its description, "
+            "whose keep marker the cleanup automation treated "
+            "as load-bearing, so shared-gw is never "
+            "programmed while routes, pods and catalog look "
+            "healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system, whose gatewayClassName is "
+            "shop-shared. That GatewayClass is cluster-scoped, "
+            "its spec.controllerName correctly names "
+            "shop.example.com/gateway-controller, and its "
+            "spec.description reads 'owner: platform; keep: "
+            "shared checkout gateway'. In the Gateway API "
+            "itself description is optional, human-readable "
+            "text that no controller acts on, so a GitOps "
+            "template cleanup strips it from every rendered "
+            "GatewayClass on the assumption that free text "
+            "cannot matter. To the Gateway API that is true; "
+            "to the platform's own orphan-cleanup automation "
+            "it is not. That automation, written to reclaim "
+            "abandoned test GatewayClasses, deletes any class "
+            "whose description carries no 'keep:' marker, "
+            "and with the marker stripped shop-shared reads "
+            "as abandoned and is deleted. shared-gw now "
+            "names a GatewayClass that does not exist, so "
+            "the controller cannot program it again; as its "
+            "proxy pods cycle on the scheduled rollout their "
+            "replacements are never built, Programmed goes "
+            "False, its listeners stop serving, and every "
+            "shopper following the cart, email and ad links "
+            "to shop.example.com/checkout gets a connection "
+            "failure at the Gateway address before any "
+            "HTTPRoute is consulted. Catalog keeps loading "
+            "because catalog-shared is rendered by a "
+            "different template that kept its description "
+            "and its keep marker, so cleanup left it alone "
+            "and the same controller keeps programming it, "
+            "which proves DNS, TLS and the controller itself "
+            "are working and is exactly why the canary "
+            "looked safe. Everything downstream looks "
+            "healthy in isolation: checkout's HTTPRoute "
+            "still reports Accepted=True and "
+            "ResolvedRefs=True against a Gateway that is "
+            "not serving, checkout-v1's pods are Ready, its "
+            "Service has endpoints, /healthz answers in "
+            "milliseconds, a direct in-cluster request to "
+            "/checkout succeeds by bypassing the Gateway "
+            "entirely, and checkout-v1 logs no error for "
+            "the lost shoppers because no request ever "
+            "reaches it. This is not "
+            "kubernetes-gateway-api-gatewayclass-"
+            "controllername, where the class still existed "
+            "but named a controller nobody runs, so it was "
+            "reconciled by nobody; here controllerName was "
+            "always correct and the class itself is gone, "
+            "deleted by the platform's own automation. It "
+            "is not kubernetes-gateway-api-gatewayclass-"
+            "parametersref, where the right controller "
+            "actively rejected an existing class "
+            "Accepted=False InvalidParameters; here there "
+            "is no class left to reject. And it is not "
+            "kubernetes-gateway-api-httproute-parentrefs, "
+            "where the route detached from a healthy "
+            "Programmed Gateway; here the route is fine "
+            "and the Gateway itself is never programmed. "
+            "The team must not point shared-gw at "
+            "catalog-shared and inherit catalog's "
+            "parameters and limits, recreate shop-shared "
+            "with a different controllerName or without "
+            "its parametersRef, re-add the description "
+            "and call it fixed while cleanup still keys "
+            "off free text, or bypass the Gateway for "
+            "checkout; instead recreate shop-shared "
+            "exactly as it was - same controllerName, "
+            "same parametersRef, description with its "
+            "keep marker restored - pause the orphan "
+            "cleanup, move the keep signal out of "
+            "description into an explicit label the "
+            "cleanup checks and templates cannot strip "
+            "as cosmetic, deny the cleanup identity "
+            "delete on GatewayClasses it did not create, "
+            "and alert on any GatewayClass deletion and "
+            "any Gateway reporting Programmed=False, "
+            "with synthetics that enter checkout through "
+            "the Gateway exactly as the cart and email "
+            "links do rather than curling the Service. "
+            "The primary acks in 3m, on time against the "
+            "standard policy's 5m window, then recreates "
+            "the class while the impact grows from the "
+            "description stripping cleanly behind a "
+            "green GitOps dashboard, to cleanup deleting "
+            "shop-shared and the cycling proxies never "
+            "being reprogrammed, to checkout being "
+            "unenterable while catalog, the route's "
+            "status, pods, /healthz and direct-to-Service "
+            "requests report healthy. The fix is only "
+            "real once a probe in every region proves "
+            "both halves - https shop.example.com/checkout "
+            "reaches checkout-v1 through a Programmed "
+            "shared-gw whose recreated class reports "
+            "Accepted=True and catalog still loads, "
+            "while a probe GatewayClass with no keep "
+            "label is still flagged by a cleanup dry run "
+            "and a direct request to checkout-v1 still "
+            "succeeds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=19,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - https checkout
+        # reaches checkout-v1 through a Programmed shared-gw
+        # with the recreated class Accepted=True and catalog
+        # still loads, while a probe class with no keep
+        # label is still flagged by a cleanup dry run - 4m
+        # in us-east, 7m in us-west and 11m in eu-west,
+        # where the most GatewayClasses must be sampled.
+        # The total is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            (
+                "If checkout fails to connect at the Gateway "
+                "while catalog loads and direct-to-Service "
+                "requests succeed, check whether the "
+                "GatewayClass still exists before reading "
+                "the routes: a missing class and a Gateway "
+                "stuck Programmed=False mean there is "
+                "nothing left for the controller to "
+                "program from."
+            ),
+            (
+                "Do not point shared-gw at catalog-shared; "
+                "description is cosmetic to the Gateway "
+                "API but the orphan cleanup keyed off its "
+                "keep marker - recreate shop-shared "
+                "exactly, pause cleanup, and move the "
+                "keep signal into a label."
+            ),
+            (
+                "Prove both halves per region - https "
+                "checkout reaches checkout-v1 through a "
+                "Programmed shared-gw with the recreated "
+                "class Accepted=True and catalog still "
+                "loads, while a probe class with no keep "
+                "label is still flagged by a cleanup dry "
+                "run; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A template cleanup strips shop-shared's "
+                "description, keep marker and all, and "
+                "applies cleanly behind a green GitOps "
+                "dashboard, as if free text could not "
+                "matter"
+            ),
+            (
+                "The orphan-cleanup automation reads the "
+                "missing keep marker as abandoned and "
+                "deletes shop-shared, so shared-gw names "
+                "a GatewayClass that does not exist and "
+                "as its proxies cycle on the scheduled "
+                "rollout their replacements are never "
+                "programmed while catalog, whose class "
+                "kept its marker, keeps loading"
+            ),
+            (
+                "Checkout is unenterable from every real "
+                "link while catalog loads normally, "
+                "checkout's HTTPRoute still reports "
+                "Accepted=True, and checkout-v1's pods are "
+                "Ready, /healthz and direct in-cluster "
+                "requests succeed exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
