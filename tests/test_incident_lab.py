@@ -33547,6 +33547,157 @@ class TestKubernetesGatewayApiGatewayClassDescriptionScenario(
         self.assertIn("86/100", out)
 
 
+class TestKubernetesGatewayApiGatewayListenersTlsScenario(
+        unittest.TestCase):
+    """kubernetes-gateway-api-gateway-listeners-tls: the
+    https listener's certificateRef names the shop-tls
+    Secret in secrets-system, but no ReferenceGrant in
+    that namespace permits Gateways from gateway-system
+    to reference it, so the listener is never programmed
+    and every handshake fails.
+
+    Distinct from kubernetes-gateway-api-referencegrant-
+    namespace (a grant for a cross-namespace backendRef
+    sat in the wrong namespace and a serving Gateway
+    answered 500s; here no grant exists, the reference
+    is the listener's own certificate, and nothing
+    serves), from kubernetes-gateway-api-httproute-
+    backendref (the route's backend could not be
+    resolved; here the route resolves and the failure
+    is at the handshake) and from kubernetes-gateway-
+    api-tlsroute (a programmed Passthrough listener
+    closed unmatched SNI; here the Terminate listener
+    is never programmed).
+
+    The primary acks on time in 4m, mitigates in 21m and
+    scores 95, burning 57.9% of the monthly error
+    budget. Per-region verification costs 24m (5/7/12),
+    so mitigation lands at 49m, the score drops to 83
+    and the burn reaches 113.4%.
+    """
+
+    NAME = ("kubernetes-gateway-api-gateway-"
+            "listeners-tls")
+
+    def test_gateway_listeners_tls_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 24)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+        # The permission rule at the heart of the
+        # incident: a Gateway reads a certificate Secret
+        # in its own namespace freely, but a Secret in
+        # another namespace needs a ReferenceGrant in
+        # the Secret's namespace allowing Gateways from
+        # the Gateway's namespace to reference Secrets.
+        def cert_readable(gateway_ns, secret_ns, grants):
+            if gateway_ns == secret_ns:
+                return True
+            return (secret_ns, gateway_ns) in grants
+
+        # Before the move: shop-tls sat beside shared-gw.
+        self.assertTrue(cert_readable(
+            "gateway-system", "gateway-system", set()))
+        # After the move, naming secrets-system on the
+        # certificateRef grants nothing by itself.
+        self.assertFalse(cert_readable(
+            "gateway-system", "secrets-system", set()))
+        # Catalog's certificate never moved, so it loads.
+        self.assertTrue(cert_readable(
+            "gateway-system", "gateway-system", set()))
+        # The fix: a grant in secrets-system scoped to
+        # Gateways from gateway-system.
+        grants = {("secrets-system", "gateway-system")}
+        self.assertTrue(cert_readable(
+            "gateway-system", "secrets-system", grants))
+        # A probe Gateway elsewhere is still refused:
+        # the grant is scoped, not blanket.
+        self.assertFalse(cert_readable(
+            "checkout", "secrets-system", grants))
+        # A grant recorded in the wrong namespace - the
+        # Gateway's own - consents to nothing.
+        self.assertFalse(cert_readable(
+            "gateway-system", "secrets-system",
+            {("gateway-system", "gateway-system")}))
+
+    def test_unverified_scores_95(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 25)
+        self.assertEqual(score.time_to_resolve_min, 32)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.verify_delay_min, 0)
+        self.assertEqual(score.points, 95)
+        self.assertEqual(score.downtime_min, 25)
+        self.assertEqual(score.error_budget_burn_pct, 57.9)
+
+    def test_verified_per_region_scores_83(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 24)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(9, "us-east"), (16, "us-west"),
+             (28, "eu-west")])
+        self.assertEqual(score.time_to_mitigate_min, 49)
+        self.assertEqual(score.time_to_resolve_min, 56)
+        self.assertEqual(score.points, 83)
+        self.assertEqual(score.error_budget_burn_pct, 113.4)
+
+    def test_default_cost_run_scores_91(self):
+        default = replace(
+            get(self.NAME), verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(result.score.time_to_mitigate_min, 34)
+        self.assertEqual(result.score.points, 91)
+        self.assertEqual(result.score.error_budget_burn_pct, 78.7)
+
+    def test_template_round_trips_gateway_listeners_tls(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 5, "us-west": 7,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump({"scenarios": {self.NAME: data}}, handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_cli_runs_gateway_listeners_tls(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("95/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     24m "
+            "(us-east 5m, us-west 7m, eu-west 12m)", out)
+        self.assertIn("83/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -34768,7 +34919,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.186.0", text)
+        self.assertIn("Generated by incident-lab 0.187.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -34971,7 +35122,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.186.0")
+                         "incident-lab 0.187.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -35632,7 +35783,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.186.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.187.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)

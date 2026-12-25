@@ -16040,6 +16040,204 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-gateway-listeners-tls": Scenario(
+        name="kubernetes-gateway-api-gateway-listeners-tls",
+        service="checkout-gateway",
+        title=(
+            "Checkout's https listener names its TLS Secret "
+            "in a dedicated secrets namespace with no "
+            "ReferenceGrant permitting the cross-namespace "
+            "certificateRef, so the listener is never "
+            "programmed and every handshake fails while the "
+            "route, pods and catalog look healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system. Its https listener on port 443 "
+            "for shop.example.com sets tls.mode Terminate "
+            "and one certificateRef naming the Secret "
+            "shop-tls, which used to live beside the "
+            "Gateway in gateway-system. A secrets-hardening "
+            "change moves shop-tls into a dedicated "
+            "secrets-system namespace, where only the "
+            "platform team holds write access, and updates "
+            "the certificateRef to carry namespace "
+            "secrets-system on the assumption that naming "
+            "the namespace is all a cross-namespace "
+            "reference needs. It is not: a Secret is "
+            "namespace-scoped, and a Gateway may only "
+            "reference one in another namespace when a "
+            "ReferenceGrant in that target namespace "
+            "permits Gateways from gateway-system to "
+            "reference Secrets there. No grant was created, "
+            "because the change looked like a pure move. "
+            "Apply and GitOps report success - the ref is "
+            "well-formed and the Secret exists - but the "
+            "controller reports the listener "
+            "ResolvedRefs=False with reason RefNotPermitted "
+            "and never programs it: with no certificate it "
+            "is allowed to read, there is nothing to "
+            "terminate TLS with, so every shopper following "
+            "the cart, email and ad links to "
+            "https://shop.example.com/checkout fails the "
+            "TLS handshake at the Gateway before any "
+            "HTTPRoute is consulted, while the plain-http "
+            "listener still answers and redirects them to "
+            "the broken https one. Catalog keeps loading "
+            "because its certificate Secret stayed in "
+            "gateway-system beside its Gateway, where no "
+            "grant is needed, which proves DNS, the "
+            "controller and the GatewayClass are all "
+            "working and is exactly why the canary looked "
+            "safe. Everything downstream looks healthy in "
+            "isolation: shop-shared reports Accepted=True, "
+            "checkout's HTTPRoute still reports "
+            "Accepted=True and ResolvedRefs=True against a "
+            "listener that is not serving, shop-tls exists "
+            "with a valid, unexpired certificate for "
+            "shop.example.com, checkout-v1's pods are "
+            "Ready, its Service has endpoints, /healthz "
+            "answers in milliseconds, a direct in-cluster "
+            "request to /checkout succeeds by bypassing "
+            "the Gateway entirely, and checkout-v1 logs no "
+            "error for the lost shoppers because no "
+            "request ever reaches it. This is not "
+            "kubernetes-gateway-api-referencegrant-"
+            "namespace, where a grant authorizing a "
+            "cross-namespace backendRef was moved into "
+            "the route's namespace and a serving Gateway "
+            "answered 500s; here no grant exists anywhere, "
+            "the reference is the listener's own "
+            "certificate, and nothing is serving to "
+            "answer at all. It is not "
+            "kubernetes-gateway-api-httproute-backendref, "
+            "where the route's backend could not be "
+            "resolved; here the route resolves fine and "
+            "the failure is one layer earlier, at the "
+            "handshake. And it is not "
+            "kubernetes-gateway-api-tlsroute, where a "
+            "programmed Passthrough listener closed "
+            "connections whose SNI matched no route; here "
+            "the Terminate listener is never programmed. "
+            "The team must not copy shop-tls back into "
+            "gateway-system and abandon the hardening, "
+            "grant every namespace access to every Secret "
+            "in secrets-system to make the error go away, "
+            "switch the listener to Passthrough so the "
+            "Gateway needs no certificate and checkout-v1 "
+            "suddenly has to terminate TLS itself, or "
+            "bypass the Gateway for checkout; instead "
+            "create a ReferenceGrant in secrets-system "
+            "scoped to Gateways from gateway-system "
+            "referencing the shop-tls Secret, "
+            "contract-check in CI that every "
+            "cross-namespace certificateRef has a matching "
+            "grant in the Secret's namespace, and alert "
+            "on any listener reporting ResolvedRefs=False "
+            "or Programmed=False, with synthetics that "
+            "complete a real TLS handshake for "
+            "shop.example.com through the Gateway exactly "
+            "as the cart and email links do rather than "
+            "curling the Service. The primary acks in 4m, "
+            "on time against the standard policy's 5m "
+            "window, then adds the grant while the impact "
+            "grows from the Secret move applying cleanly "
+            "behind a green GitOps dashboard, to the "
+            "listener going unprogrammed and handshakes "
+            "failing, to checkout being unenterable while "
+            "catalog, the route's status, the certificate "
+            "itself, pods, /healthz and direct-to-Service "
+            "requests report healthy. The fix is only "
+            "real once a probe in every region proves "
+            "both halves - https shop.example.com/checkout "
+            "completes its handshake with the shop-tls "
+            "certificate presented by shared-gw, reaches "
+            "checkout-v1 and catalog still loads, while a "
+            "probe Gateway in another namespace naming "
+            "shop-tls with no grant of its own still "
+            "reports RefNotPermitted and a direct request "
+            "to checkout-v1 still succeeds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=21,
+        resolve_delay_min=7,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - the handshake
+        # for shop.example.com completes with the shop-tls
+        # certificate and checkout reaches checkout-v1
+        # while a probe Gateway in another namespace is
+        # still refused the Secret - 5m in us-east, 7m in
+        # us-west and 12m in eu-west, where the most
+        # Gateways and Secrets must be sampled. The total
+        # is 24m, 15m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+            (
+                "If checkout fails the TLS handshake at "
+                "the Gateway while catalog loads and "
+                "direct-to-Service requests succeed, read "
+                "the listener status before the routes: "
+                "ResolvedRefs=False RefNotPermitted on "
+                "the https listener means the controller "
+                "may not read the certificate Secret it "
+                "names."
+            ),
+            (
+                "Do not copy the Secret back or grant "
+                "everyone access; naming the namespace "
+                "on a certificateRef is not permission - "
+                "add a ReferenceGrant in the Secret's "
+                "namespace scoped to Gateways from "
+                "gateway-system referencing shop-tls."
+            ),
+            (
+                "Prove both halves per region - the "
+                "handshake for shop.example.com "
+                "completes with the shop-tls certificate "
+                "and checkout reaches checkout-v1 while "
+                "a probe Gateway in another namespace "
+                "is still RefNotPermitted; eu-west is "
+                "slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A secrets-hardening change moves "
+                "shop-tls into secrets-system, updates "
+                "the https listener's certificateRef to "
+                "name that namespace, and applies "
+                "cleanly behind a green GitOps "
+                "dashboard, as if naming a namespace "
+                "were permission to read across it"
+            ),
+            (
+                "With no ReferenceGrant in "
+                "secrets-system, the controller reports "
+                "the https listener ResolvedRefs=False "
+                "RefNotPermitted and never programs it, "
+                "so handshakes for shop.example.com "
+                "fail at the Gateway while catalog, "
+                "whose certificate stayed beside its "
+                "Gateway, keeps loading"
+            ),
+            (
+                "Checkout is unenterable from every "
+                "real link while catalog loads "
+                "normally, checkout's HTTPRoute still "
+                "reports Accepted=True, the certificate "
+                "itself is valid, and checkout-v1's "
+                "pods are Ready, /healthz and direct "
+                "in-cluster requests succeed exactly "
+                "as intended"
+            ),
+        ),
+    ),
 }
 
 
