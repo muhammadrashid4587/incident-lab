@@ -16238,6 +16238,208 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-gateway-listeners-allowedroutes-kinds": Scenario(
+        name="kubernetes-gateway-api-gateway-listeners-allowedroutes-kinds",
+        service="checkout-gateway",
+        title=(
+            "Checkout's https listener gets an "
+            "explicit allowedRoutes.kinds allowlist "
+            "naming only GRPCRoute, copied from the "
+            "gRPC listener template, so the checkout "
+            "HTTPRoute is NotAllowedByListeners and "
+            "every shopper answers 404 at a "
+            "Programmed Gateway while catalog, pods "
+            "and direct requests stay healthy"
+            ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the "
+            "shared Kubernetes Gateway API Gateway "
+            "shared-gw in gateway-system. Its https "
+            "listener on port 443 for "
+            "shop.example.com terminates TLS and sets "
+            "allowedRoutes namespaces to a selector "
+            "for gateway-access=shared, which the "
+            "checkout namespace carries, and it "
+            "originally left allowedRoutes.kinds "
+            "unset, so the listener took the default "
+            "for an HTTPS listener and admitted "
+            "HTTPRoutes. A platform template "
+            "standardisation makes every listener's "
+            "allowedRoutes explicit and copies the "
+            "kinds block from the internal gRPC "
+            "listener, setting kinds to a single "
+            "entry, GRPCRoute, on the assumption that "
+            "naming the kinds a platform supports is "
+            "documentation and that HTTP traffic is "
+            "obviously still welcome on an https "
+            "listener. It is not documentation: "
+            "allowedRoutes.kinds is an allowlist, and "
+            "a route whose kind is not listed may not "
+            "attach to that listener at all, whatever "
+            "its namespace, hostname or parentRefs "
+            "say. Apply and GitOps report success, "
+            "the Gateway stays Programmed=True, TLS "
+            "still terminates, and the internal "
+            "pricing GRPCRoute attaches and serves, "
+            "but checkout's HTTPRoute flips to "
+            "Accepted=False with reason "
+            "NotAllowedByListeners, the listener's "
+            "AttachedRoutes drops to zero for HTTP, "
+            "and every shopper following the cart, "
+            "email and ad links to "
+            "https://shop.example.com/checkout gets a "
+            "404 the Gateway generates itself because "
+            "no HTTPRoute is attached to answer. "
+            "Catalog keeps loading because its "
+            "listener's kinds block correctly lists "
+            "HTTPRoute, which proves DNS, TLS, the "
+            "GatewayClass and the controller are all "
+            "working and is exactly why the template "
+            "canary looked safe. Everything "
+            "downstream looks healthy in isolation: "
+            "checkout-v1's pods are Ready, its "
+            "Service has endpoints, /healthz answers "
+            "in milliseconds, the route's backendRef "
+            "still reports ResolvedRefs=True, a "
+            "direct in-cluster request to /checkout "
+            "succeeds by bypassing the Gateway "
+            "entirely, and checkout-v1 logs no error "
+            "for the lost shoppers because no request "
+            "ever reaches it. This is not "
+            "kubernetes-gateway-api-listener-allowedroutes, "
+            "where the namespaces selector refused "
+            "the route because the label sat on the "
+            "Deployment instead of the namespace; "
+            "here the namespace is admitted and the "
+            "route's kind is not. It is not "
+            "kubernetes-gateway-api-httproute-parentrefs-sectionname, "
+            "where the route named a listener section "
+            "that did not exist; here it names the "
+            "right listener and that listener refuses "
+            "its kind. And it is not "
+            "kubernetes-gateway-api-gateway-listeners-tls, "
+            "where the listener was never programmed "
+            "and handshakes failed; here the listener "
+            "serves, TLS completes, and the Gateway "
+            "answers 404. The team must not delete "
+            "allowedRoutes entirely to make the error "
+            "go away, widen namespaces to From All, "
+            "move checkout onto the catalog listener, "
+            "or convert checkout to a GRPCRoute; "
+            "instead list HTTPRoute in the https "
+            "listener's allowedRoutes.kinds alongside "
+            "GRPCRoute if gRPC really shares it, "
+            "contract-check in CI that every "
+            "listener's kinds admit the route kinds "
+            "its parentRefs expect, and alert on any "
+            "route reporting Accepted=False "
+            "NotAllowedByListeners or a listener's "
+            "AttachedRoutes dropping to zero, with "
+            "synthetics that request "
+            "shop.example.com/checkout through the "
+            "Gateway exactly as the cart and email "
+            "links do rather than curling the "
+            "Service. The primary acks in 3m, on time "
+            "against the standard policy's 5m window, "
+            "then restores HTTPRoute to the kinds "
+            "allowlist while the impact grows from "
+            "the template applying cleanly behind a "
+            "green GitOps dashboard, to the HTTPRoute "
+            "detaching and AttachedRoutes falling to "
+            "zero, to checkout answering 404 to every "
+            "real link while catalog, the pricing "
+            "GRPCRoute, pods, /healthz and "
+            "direct-to-Service requests report "
+            "healthy. The fix is only real once a "
+            "probe in every region proves both halves "
+            "- https shop.example.com/checkout "
+            "reaches checkout-v1 with the HTTPRoute "
+            "Accepted=True and catalog still loads, "
+            "while a probe route of a kind the "
+            "listener still does not list, such as a "
+            "TCPRoute, is still NotAllowedByListeners "
+            "and a direct request to checkout-v1 "
+            "still succeeds."
+            ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=20,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout reaches
+        # checkout-v1 with the HTTPRoute Accepted while a
+        # probe route of an unlisted kind is still refused
+        # NotAllowedByListeners - 4m in us-east, 8m in
+        # us-west and 11m in eu-west, where the most
+        # listeners and route kinds must be sampled. The
+        # total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 11,
+        },
+        hints=(
+                (
+                    "If checkout answers 404 at a "
+                    "Programmed Gateway while TLS "
+                    "completes, catalog loads and "
+                    "direct-to-Service requests succeed, "
+                    "read the route's parent status "
+                    "before the backend: Accepted=False "
+                    "NotAllowedByListeners with "
+                    "AttachedRoutes at zero means the "
+                    "listener refused the route itself."
+                ),
+                (
+                    "Do not delete allowedRoutes or widen "
+                    "namespaces to From All; check "
+                    "allowedRoutes.kinds - it is an "
+                    "allowlist, and an https listener "
+                    "listing only GRPCRoute admits no "
+                    "HTTPRoute however correct its "
+                    "namespace selector is."
+                ),
+                (
+                    "Prove both halves per region - "
+                    "shop.example.com/checkout reaches "
+                    "checkout-v1 with the HTTPRoute "
+                    "Accepted=True while a probe route of "
+                    "an unlisted kind is still "
+                    "NotAllowedByListeners; eu-west is "
+                    "slowest."
+                ),
+        ),
+        impact_stages=(
+                (
+                    "A template standardisation copies "
+                    "the gRPC listener's "
+                    "allowedRoutes.kinds block onto "
+                    "checkout's https listener, listing "
+                    "only GRPCRoute, and applies cleanly "
+                    "behind a green GitOps dashboard, as "
+                    "if naming kinds were documentation"
+                ),
+                (
+                    "With HTTPRoute absent from the kinds "
+                    "allowlist, checkout's HTTPRoute "
+                    "flips to Accepted=False "
+                    "NotAllowedByListeners, the "
+                    "listener's AttachedRoutes for HTTP "
+                    "drops to zero, and the Programmed "
+                    "Gateway starts answering 404 itself "
+                    "while the pricing GRPCRoute keeps "
+                    "serving"
+                ),
+                (
+                    "Checkout answers 404 to every cart, "
+                    "email and ad link while catalog "
+                    "loads normally, TLS terminates, "
+                    "checkout-v1's pods are Ready, "
+                    "/healthz and direct in-cluster "
+                    "requests succeed exactly as intended"
+                ),
+        ),
+    ),
 }
 
 
