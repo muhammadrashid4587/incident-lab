@@ -16440,6 +16440,167 @@ SCENARIOS = {
                 ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-backendref-namespace": Scenario(
+        name="kubernetes-gateway-api-httproute-backendref-namespace",
+        service="checkout-gateway",
+        title=(
+            "A template standardisation makes checkout's backendRef "
+            "explicit and sets its namespace to gateway-system, the "
+            "Gateway's namespace, so the route looks for the "
+            "checkout-v1 Service where none exists, reports "
+            "ResolvedRefs=False BackendNotFound and answers 500 while "
+            "the real Service in checkout, its pods and direct requests "
+            "stay healthy"
+            ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared Kubernetes "
+            "Gateway API Gateway shared-gw in gateway-system. Its "
+            "HTTPRoute lives in the checkout namespace, attaches to "
+            "shared-gw through parentRefs, matches "
+            "shop.example.com/checkout, and originally named its "
+            "backend with a backendRef carrying only the name "
+            "checkout-v1 and port 8080. With namespace unset, a "
+            "backendRef defaults to the namespace of the route itself, "
+            "so it resolved to the checkout-v1 Service beside the route "
+            "in checkout and checkout worked. A platform template "
+            "standardisation then makes every backendRef fully explicit "
+            "and fills the namespace field from the parent Gateway, "
+            "setting namespace gateway-system on the assumption that a "
+            "reference is resolved relative to the Gateway that will "
+            "use it. It is not: the default is the route's namespace, "
+            "and an explicit namespace replaces that default outright, "
+            "so the route now looks for a Service named checkout-v1 in "
+            "gateway-system. No such Service exists there, and naming a "
+            "namespace also makes this a cross-namespace reference that "
+            "would need a ReferenceGrant in gateway-system even if one "
+            "did. Apply and GitOps report success because "
+            "gateway-system is a real namespace and the reference is "
+            "well formed, the Gateway stays Programmed=True, TLS "
+            "terminates and the route still reports Accepted=True, but "
+            "ResolvedRefs flips to False with reason BackendNotFound, "
+            "the data plane has no backend for the matched path, and "
+            "every shopper following the cart, email and ad links to "
+            "https://shop.example.com/checkout gets a 500 the Gateway "
+            "generates itself. Catalog keeps loading because its "
+            "template pass filled in its own route namespace correctly, "
+            "which proves DNS, TLS, the GatewayClass and the controller "
+            "are all working and is exactly why the template canary "
+            "looked safe. Everything downstream looks healthy in "
+            "isolation: checkout-v1's pods in checkout are Ready, its "
+            "Service has endpoints, /healthz answers in milliseconds, a "
+            "direct in-cluster request to checkout-v1.checkout.svc "
+            "succeeds by bypassing the Gateway entirely, and "
+            "checkout-v1 logs no error for the lost shoppers because no "
+            "request ever reaches it. This is not "
+            "kubernetes-gateway-api-httproute-backendref, where the "
+            "backendRef named the right namespace and a missing "
+            "ReferenceGrant made it RefNotPermitted; here the named "
+            "namespace is simply the wrong place and the Service is not "
+            "there to permit. It is not "
+            "kubernetes-gateway-api-referencegrant-namespace, where the "
+            "grant sat in the route's namespace instead of the "
+            "backend's; here no grant can fix a reference pointing at a "
+            "namespace with no such Service. And it is not "
+            "kubernetes-gateway-api-httproute-backendref-port, where "
+            "the right Service was named on a port it does not serve; "
+            "here name and port are right and only the namespace is "
+            "wrong. The team must not create a checkout-v1 Service in "
+            "gateway-system to satisfy the reference, copy the route "
+            "into gateway-system, add a ReferenceGrant there, or point "
+            "the backendRef at a hand-maintained ClusterIP or "
+            "ExternalName alias to bypass reference resolution; instead "
+            "drop the namespace field so the backendRef defaults to the "
+            "route's checkout namespace again, or set it explicitly to "
+            "checkout, contract-check in CI that every backendRef "
+            "resolves to a Service that exists in the namespace it "
+            "names (or the route's namespace when unset) and that any "
+            "genuinely cross-namespace reference has a matching "
+            "ReferenceGrant in the target namespace, and alert on any "
+            "route reporting ResolvedRefs=False, with synthetics that "
+            "request shop.example.com/checkout through the Gateway "
+            "exactly as the cart and email links do rather than curling "
+            "the Service. The primary acks in 4m, on time against the "
+            "standard policy's 5m window, then removes the wrong "
+            "namespace while the impact grows from the template "
+            "applying cleanly behind a green GitOps dashboard, to "
+            "ResolvedRefs=False BackendNotFound and Gateway-generated "
+            "500s, to checkout answering 500 to every real link while "
+            "catalog, the route's Accepted condition, pods, /healthz "
+            "and direct-to-Service requests report healthy. The fix is "
+            "only real once a probe in every region proves both halves "
+            "- https shop.example.com/checkout reaches checkout-v1 "
+            "through the Gateway with ResolvedRefs=True and catalog "
+            "still loads, while a probe route whose backendRef names a "
+            "namespace with no such Service still reports "
+            "BackendNotFound and a direct request to "
+            "checkout-v1.checkout.svc still succeeds."
+            ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=20,
+        resolve_delay_min=7,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout reaches
+        # checkout-v1 with ResolvedRefs=True while a probe
+        # backendRef naming a namespace with no such Service
+        # still reports BackendNotFound - 4m in us-east, 9m
+        # in us-west and 11m in eu-west, where the most
+        # routes and namespaces must be sampled. The total
+        # is 24m, 15m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 9, "eu-west": 11,
+        },
+        hints=(
+                (
+                    "If checkout answers 500 at a Programmed Gateway "
+                    "while the route is Accepted=True, catalog loads "
+                    "and direct-to-Service requests succeed, read "
+                    "ResolvedRefs before the backend: BackendNotFound "
+                    "means the backendRef resolved to a namespace where "
+                    "that Service does not exist."
+                ),
+                (
+                    "Do not create the Service in gateway-system or add "
+                    "a ReferenceGrant there; check backendRef.namespace "
+                    "- unset defaults to the route's namespace, not the "
+                    "Gateway's, and an explicit gateway-system replaces "
+                    "that default outright."
+                ),
+                (
+                    "Prove both halves per region - "
+                    "shop.example.com/checkout reaches checkout-v1 with "
+                    "ResolvedRefs=True while a probe backendRef naming "
+                    "a namespace with no such Service still reports "
+                    "BackendNotFound; eu-west is slowest."
+                ),
+        ),
+        impact_stages=(
+                (
+                    "A template standardisation makes checkout's "
+                    "backendRef explicit and fills its namespace from "
+                    "the parent Gateway, setting gateway-system, and "
+                    "applies cleanly behind a green GitOps dashboard, "
+                    "as if references resolved relative to the Gateway"
+                ),
+                (
+                    "With the explicit namespace replacing the "
+                    "route-namespace default, the route looks for "
+                    "checkout-v1 in gateway-system, finds no such "
+                    "Service, flips to ResolvedRefs=False "
+                    "BackendNotFound, and the Programmed Gateway starts "
+                    "answering 500 itself while catalog keeps serving"
+                ),
+                (
+                    "Checkout answers 500 to every cart, email and ad "
+                    "link while catalog loads normally, the route stays "
+                    "Accepted=True, checkout-v1's pods are Ready, "
+                    "/healthz and direct in-cluster requests succeed "
+                    "exactly as intended"
+                ),
+        ),
+    ),
 }
 
 
