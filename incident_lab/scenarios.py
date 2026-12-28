@@ -16601,6 +16601,173 @@ SCENARIOS = {
                 ),
         ),
     ),
+    "kubernetes-gateway-api-gateway-listeners-allowedroutes-namespaces": Scenario(
+        name="kubernetes-gateway-api-gateway-listeners-allowedroutes-namespaces",
+        service="checkout-gateway",
+        title=(
+            "Checkout's https listener gets "
+            "allowedRoutes.namespaces.from set to Same, copied from "
+            "the internal admin listener, so only routes in "
+            "gateway-system may attach and the checkout HTTPRoute "
+            "in the checkout namespace is NotAllowedByListeners and "
+            "every shopper answers 404 at a Programmed Gateway "
+            "while catalog, pods and direct requests stay healthy"
+            ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system. Its https listener on port 443 for "
+            "shop.example.com terminates TLS, lists HTTPRoute in "
+            "allowedRoutes.kinds, and originally set "
+            "allowedRoutes.namespaces to from Selector with a "
+            "selector matching gateway-access=shared, which the "
+            "checkout namespace carries, so checkout's HTTPRoute in "
+            "the checkout namespace attached through its parentRefs "
+            "and checkout worked. A platform template "
+            "standardisation then makes every listener's "
+            "allowedRoutes explicit from one hardened baseline and "
+            "copies the namespaces block from the internal admin "
+            "listener, whose routes live beside the Gateway in "
+            "gateway-system, setting namespaces.from to Same on the "
+            "assumption that Same is the safe default and means "
+            "routes from the same platform. It means neither: from "
+            "Same admits only routes in the Gateway's own "
+            "namespace, gateway-system, and it replaces the "
+            "selector outright, so the gateway-access=shared label "
+            "on checkout stops mattering because there is no "
+            "selector left to match it. Apply and GitOps report "
+            "success because Same is a valid value and the admin "
+            "routes it was copied from keep attaching, the Gateway "
+            "stays Programmed=True and TLS still terminates, but "
+            "checkout's HTTPRoute flips to Accepted=False with "
+            "reason NotAllowedByListeners, the listener's "
+            "AttachedRoutes drops to zero, and every shopper "
+            "following the cart, email and ad links to "
+            "https://shop.example.com/checkout gets a 404 the "
+            "Gateway generates itself because no route from "
+            "checkout is attached to answer. Catalog keeps loading "
+            "because its listener kept the Selector namespaces "
+            "block, which proves DNS, TLS, the GatewayClass and the "
+            "controller are all working and is exactly why the "
+            "template canary looked safe. Everything downstream "
+            "looks healthy in isolation: checkout-v1's pods are "
+            "Ready, its Service has endpoints, /healthz answers in "
+            "milliseconds, the route's backendRef still reports "
+            "ResolvedRefs=True, a direct in-cluster request to "
+            "/checkout succeeds by bypassing the Gateway entirely, "
+            "and checkout-v1 logs no error for the lost shoppers "
+            "because no request ever reaches it. This is not "
+            "kubernetes-gateway-api-listener-allowedroutes, where "
+            "the namespaces selector was right and the "
+            "gateway-access=shared label sat on the Deployment "
+            "instead of the Namespace; here the label is on the "
+            "Namespace and the from value itself excludes every "
+            "namespace but the Gateway's. It is not "
+            "kubernetes-gateway-api-gateway-listeners-allowedroutes-kinds, "
+            "where the namespace was admitted and the route's kind "
+            "was not listed; here HTTPRoute is listed and the "
+            "route's namespace is refused. And it is not "
+            "kubernetes-gateway-api-httproute-parentrefs, where the "
+            "route's parentRef named no Gateway at all; here "
+            "parentRefs name shared-gw correctly and the listener "
+            "refuses the attachment. The team must not set "
+            "namespaces.from to All and let every namespace attach "
+            "routes to the shared listener, move checkout's "
+            "HTTPRoute into gateway-system, move the Gateway into "
+            "checkout, or relabel namespaces in the hope a selector "
+            "that no longer exists will match; instead restore "
+            "namespaces.from Selector with the "
+            "gateway-access=shared selector on the https listener, "
+            "contract-check in CI that every listener's "
+            "allowedRoutes.namespaces admits the namespaces whose "
+            "routes name it in parentRefs, and alert on any route "
+            "reporting Accepted=False NotAllowedByListeners or a "
+            "listener's AttachedRoutes dropping to zero, with "
+            "synthetics that request shop.example.com/checkout "
+            "through the Gateway exactly as the cart and email "
+            "links do rather than curling the Service. The primary "
+            "acks in 3m, on time against the standard policy's 5m "
+            "window, then restores the Selector namespaces block "
+            "while the impact grows from the template applying "
+            "cleanly behind a green GitOps dashboard, to the "
+            "HTTPRoute detaching and AttachedRoutes falling to "
+            "zero, to checkout answering 404 to every real link "
+            "while catalog, the admin routes, pods, /healthz and "
+            "direct-to-Service requests report healthy. The fix is "
+            "only real once a probe in every region proves both "
+            "halves - https shop.example.com/checkout reaches "
+            "checkout-v1 with the HTTPRoute Accepted=True and "
+            "catalog still loads, while a probe route from a "
+            "namespace without the gateway-access=shared label is "
+            "still NotAllowedByListeners and a direct request to "
+            "checkout-v1 still succeeds."
+            ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=21,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout reaches
+        # checkout-v1 with the HTTPRoute Accepted while a
+        # probe route from an unlabelled namespace is still
+        # refused NotAllowedByListeners - 5m in us-east, 8m
+        # in us-west and 12m in eu-west, where the most
+        # listeners and namespaces must be sampled. The
+        # total is 25m, 16m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 12,
+        },
+        hints=(
+                (
+                    "If checkout answers 404 at a Programmed Gateway while "
+                    "TLS completes, catalog loads and direct-to-Service "
+                    "requests succeed, read the route's parent status "
+                    "before the backend: Accepted=False "
+                    "NotAllowedByListeners with AttachedRoutes at zero "
+                    "means the listener refused the route itself."
+                ),
+                (
+                    "Do not set namespaces.from to All or move the route "
+                    "into gateway-system; check allowedRoutes.namespaces - "
+                    "from Same admits only routes in the Gateway's own "
+                    "namespace and replaces the selector, so checkout's "
+                    "gateway-access=shared label cannot help."
+                ),
+                (
+                    "Prove both halves per region - "
+                    "shop.example.com/checkout reaches checkout-v1 with the "
+                    "HTTPRoute Accepted=True while a probe route from an "
+                    "unlabelled namespace is still NotAllowedByListeners; "
+                    "eu-west is slowest."
+                ),
+        ),
+        impact_stages=(
+                (
+                    "A template standardisation copies the internal admin "
+                    "listener's allowedRoutes.namespaces block onto "
+                    "checkout's https listener, setting from Same, and "
+                    "applies cleanly behind a green GitOps dashboard, as if "
+                    "Same were the safe default"
+                ),
+                (
+                    "With Same admitting only routes in gateway-system and "
+                    "the gateway-access=shared selector gone, checkout's "
+                    "HTTPRoute flips to Accepted=False "
+                    "NotAllowedByListeners, the listener's AttachedRoutes "
+                    "drops to zero, and the Programmed Gateway starts "
+                    "answering 404 itself while catalog and the admin "
+                    "routes keep serving"
+                ),
+                (
+                    "Checkout answers 404 to every cart, email and ad link "
+                    "while catalog loads normally, TLS terminates, "
+                    "checkout-v1's pods are Ready, /healthz and direct "
+                    "in-cluster requests succeed exactly as intended"
+                ),
+        ),
+    ),
 }
 
 
