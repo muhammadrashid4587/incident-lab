@@ -16768,6 +16768,173 @@ SCENARIOS = {
                 ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-parentrefs-port": Scenario(
+        name="kubernetes-gateway-api-httproute-parentrefs-port",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute parentRef gets port 8080 filled "
+            "in from the backend Service, but shared-gw has no "
+            "listener on 8080, so the route detaches with "
+            "NoMatchingParent and every shopper answers 404 at a "
+            "Programmed Gateway while catalog, pods and direct "
+            "requests stay healthy"
+            ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system, whose https listener serves "
+            "shop.example.com on port 443 and whose http listener "
+            "on port 80 only redirects to it. Checkout's HTTPRoute "
+            "in the checkout namespace originally named shared-gw "
+            "in gateway-system in its parentRefs with no port, so "
+            "it attached to the https listener and checkout "
+            "worked. A platform template standardisation then "
+            "makes every parentRef fully explicit and fills the "
+            "port field from the route's backend, setting port "
+            "8080 - the port checkout-v1's pods and Service "
+            "actually serve - on the assumption that a parentRef "
+            "port names where traffic is ultimately delivered. It "
+            "does not: a parentRef port selects a listener on the "
+            "parent Gateway, and a route carrying one attaches "
+            "only to listeners on that port. Shared-gw has no "
+            "listener on 8080, so no listener matches however "
+            "correct the Gateway name, namespace, sectionName, "
+            "hostname and allowedRoutes all are. Apply and GitOps "
+            "report success because 8080 is a valid port number "
+            "and a real port elsewhere in the request path, the "
+            "Gateway stays Programmed=True and TLS still "
+            "terminates on 443, but checkout's HTTPRoute flips to "
+            "Accepted=False with reason NoMatchingParent, the "
+            "https listener's AttachedRoutes drops to zero, and "
+            "every shopper following the cart, email and ad links "
+            "to https://shop.example.com/checkout gets a 404 the "
+            "Gateway generates itself because no checkout route "
+            "is attached to answer. Catalog keeps loading because "
+            "its parentRef port was filled in as 443, the port of "
+            "the listener it attaches to, which proves DNS, TLS, "
+            "the GatewayClass and the controller are all working "
+            "and is exactly why the template canary looked safe. "
+            "Everything downstream looks healthy in isolation: "
+            "checkout-v1's pods are Ready and listening on 8080, "
+            "its Service has endpoints, /healthz answers in "
+            "milliseconds, the route's backendRef still reports "
+            "ResolvedRefs=True, a direct in-cluster request to "
+            "checkout-v1 on 8080 succeeds by bypassing the Gateway "
+            "entirely, and checkout-v1 logs no error for the lost "
+            "shoppers because no request ever reaches it. This is "
+            "not kubernetes-gateway-api-httproute-parentrefs, "
+            "where the parentRef namespace was stripped and "
+            "shared-gw resolved in the route's own namespace; "
+            "here the namespace is gateway-system and only the "
+            "port matches no listener. It is not "
+            "kubernetes-gateway-api-httproute-parentrefs-sectionname, "
+            "where the listeners were renamed under a stale "
+            "sectionName pin; here the https listener keeps its "
+            "name and the numeric port pin is what misses. And it "
+            "is not kubernetes-gateway-api-httproute-backendref-port, "
+            "where the route attached and its backendRef named a "
+            "port the Service does not serve, answering 500 with "
+            "ResolvedRefs=False; here attachment itself fails and "
+            "the Gateway answers 404. The team must not add a "
+            "listener on 8080 to the shared Gateway, move "
+            "checkout-v1 onto port 443, or drop the namespace or "
+            "sectionName in the hope of widening the match; "
+            "instead set the parentRef port to 443, the https "
+            "listener's port (or drop the port field), "
+            "contract-check in CI that every parentRef port "
+            "matches a listener port on the Gateway it names, and "
+            "alert on any route reporting Accepted=False "
+            "NoMatchingParent or a listener's AttachedRoutes "
+            "dropping to zero, with synthetics that request "
+            "shop.example.com/checkout through the Gateway exactly "
+            "as the cart and email links do rather than curling "
+            "the Service on 8080. The primary acks in 4m, on time "
+            "against the standard policy's 5m window, then "
+            "corrects the parentRef port while the impact grows "
+            "from the template applying cleanly behind a green "
+            "GitOps dashboard, to the HTTPRoute detaching and "
+            "AttachedRoutes falling to zero, to checkout answering "
+            "404 to every real link while catalog, pods, /healthz "
+            "and direct-to-Service requests on 8080 report "
+            "healthy. The fix is only real once a probe in every "
+            "region proves both halves - https "
+            "shop.example.com/checkout reaches checkout-v1 with "
+            "the HTTPRoute Accepted=True on the 443 listener and "
+            "catalog still loads, while a probe route whose "
+            "parentRef still carries port 8080 still reports "
+            "NoMatchingParent, no 8080 listener has appeared on "
+            "shared-gw and a direct request to checkout-v1 on "
+            "8080 still succeeds."
+            ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=19,
+        resolve_delay_min=7,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout reaches
+        # checkout-v1 with the HTTPRoute Accepted on the 443
+        # listener while a probe route still pinned to port
+        # 8080 is still NoMatchingParent and no 8080 listener
+        # exists - 4m in us-east, 7m in us-west and 12m in
+        # eu-west, where the most Gateway listeners and route
+        # parentRefs must be sampled. The total is 23m, 14m
+        # more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 12,
+        },
+        hints=(
+                (
+                    "If checkout answers 404 at a Programmed Gateway "
+                    "while TLS completes, catalog loads and direct "
+                    "requests to checkout-v1 on 8080 succeed, read the "
+                    "route's parent status before the backend: "
+                    "Accepted=False NoMatchingParent with "
+                    "AttachedRoutes at zero means no listener matched "
+                    "the parentRef itself."
+                ),
+                (
+                    "Do not add an 8080 listener or move checkout-v1; "
+                    "check the parentRef port - it selects a listener "
+                    "on the parent Gateway, not the backend Service "
+                    "port, and shared-gw listens on 443 and 80, so a "
+                    "port of 8080 matches nothing."
+                ),
+                (
+                    "Prove both halves per region - "
+                    "shop.example.com/checkout reaches checkout-v1 with "
+                    "the HTTPRoute Accepted=True on the 443 listener "
+                    "while a probe route pinned to port 8080 still "
+                    "reports NoMatchingParent; eu-west is slowest."
+                ),
+        ),
+        impact_stages=(
+                (
+                    "A template standardisation fills checkout's "
+                    "HTTPRoute parentRef port in from the backend "
+                    "Service, setting 8080, and applies cleanly behind "
+                    "a green GitOps dashboard, as if the parentRef "
+                    "port named where traffic is delivered"
+                ),
+                (
+                    "Because a parentRef port selects a listener on "
+                    "the parent Gateway and shared-gw has no listener "
+                    "on 8080, checkout's HTTPRoute flips to "
+                    "Accepted=False NoMatchingParent, the https "
+                    "listener's AttachedRoutes drops to zero, and the "
+                    "Programmed Gateway starts answering 404 itself "
+                    "while catalog keeps serving"
+                ),
+                (
+                    "Checkout answers 404 to every cart, email and ad "
+                    "link while catalog loads normally, TLS "
+                    "terminates, checkout-v1's pods are Ready on 8080, "
+                    "/healthz and direct in-cluster requests succeed "
+                    "exactly as intended"
+                ),
+        ),
+    ),
 }
 
 

@@ -34134,6 +34134,143 @@ class TestKubernetesGatewayApiGatewayListenersAllowedRoutesNamespacesScenario(
         self.assertIn("83/100", out)
 
 
+class TestKubernetesGatewayApiHttpRouteParentRefsPortScenario(
+        unittest.TestCase):
+    """kubernetes-gateway-api-httproute-parentrefs-port: the
+    parentRef port is filled in as 8080 from the backend
+    Service, but a parentRef port selects a listener on the
+    parent Gateway and shared-gw listens on 443 and 80, so
+    the checkout HTTPRoute detaches with NoMatchingParent
+    and every shopper answers 404 at a Programmed Gateway.
+
+    Distinct from kubernetes-gateway-api-httproute-parentrefs
+    (the namespace was stripped and shared-gw resolved in
+    the route's own namespace; here the namespace is right
+    and only the port matches no listener), from
+    kubernetes-gateway-api-httproute-parentrefs-sectionname
+    (the listeners were renamed under a stale sectionName
+    pin; here the https listener keeps its name) and from
+    kubernetes-gateway-api-httproute-backendref-port (the
+    route attached and the backendRef port was wrong,
+    answering 500; here attachment itself fails with 404).
+
+    The primary acks on time in 4m, mitigates in 19m
+    and scores 96, burning 53.2% of the monthly error
+    budget. Per-region verification costs 23m (4/7/12),
+    so mitigation lands at 46m, the score drops to 85
+    and the burn reaches 106.5%.
+    """
+
+    NAME = "kubernetes-gateway-api-httproute-parentrefs-port"
+
+    def test_httproute_parentrefs_port_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        self.assertEqual(scenario.verify_delay_min_total(), 23)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+        # The parentRef-port rule at the heart of the
+        # incident: an unset port attaches to any listener
+        # the route otherwise matches; a set port attaches
+        # only to listeners on that port of the parent
+        # Gateway, whatever port the backend serves.
+        listeners = {"https": 443, "http": 80}
+
+        def attaches(parent_port):
+            if parent_port is None:
+                return True
+            return parent_port in listeners.values()
+
+        # Before the template change the port was unset and
+        # checkout attached to the https listener.
+        self.assertTrue(attaches(None))
+        # Catalog's port was filled in as its listener's
+        # port, so it keeps loading.
+        self.assertTrue(attaches(443))
+        # After filling checkout's port in from the backend
+        # Service, 8080 matches no listener on shared-gw,
+        # however real a port it is downstream.
+        self.assertFalse(attaches(8080))
+        # The fix pins the port to the https listener.
+        self.assertTrue(attaches(443))
+
+    def test_unverified_scores_96(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 23)
+        self.assertEqual(score.time_to_resolve_min, 30)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.verify_delay_min, 0)
+        self.assertEqual(score.points, 96)
+        self.assertEqual(score.downtime_min, 23)
+        self.assertEqual(score.error_budget_burn_pct, 53.2)
+
+    def test_verified_per_region_scores_85(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 23)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(8, "us-east"), (15, "us-west"),
+             (27, "eu-west")])
+        self.assertEqual(score.time_to_mitigate_min, 46)
+        self.assertEqual(score.time_to_resolve_min, 53)
+        self.assertEqual(score.points, 85)
+        self.assertEqual(score.error_budget_burn_pct, 106.5)
+
+    def test_default_cost_run_scores_92(self):
+        default = replace(
+            get(self.NAME), verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(result.score.time_to_mitigate_min, 32)
+        self.assertEqual(result.score.points, 92)
+        self.assertEqual(result.score.error_budget_burn_pct, 74.1)
+
+    def test_template_round_trips_parentrefs_port(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 7,
+                          "eu-west": 12})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump({"scenarios": {self.NAME: data}}, handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_cli_runs_parentrefs_port(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("96/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     23m "
+            "(us-east 4m, us-west 7m, eu-west 12m)", out)
+        self.assertIn("85/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -35355,7 +35492,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.190.0", text)
+        self.assertIn("Generated by incident-lab 0.191.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -35558,7 +35695,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.190.0")
+                         "incident-lab 0.191.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -36219,7 +36356,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.190.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.191.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
