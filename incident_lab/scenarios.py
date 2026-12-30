@@ -16935,6 +16935,195 @@ SCENARIOS = {
                 ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-parentrefs-group": Scenario(
+        name="kubernetes-gateway-api-httproute-parentrefs-group",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute parentRef gets group "
+            "networking.k8s.io copied from the old Ingress "
+            "manifests, but no Gateway kind exists in that "
+            "group, so the route detaches with "
+            "NoMatchingParent and every shopper answers 404 "
+            "at a Programmed Gateway while catalog, pods and "
+            "direct requests stay healthy"
+            ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system, whose https listener serves "
+            "shop.example.com on port 443. Checkout's "
+            "HTTPRoute in the checkout namespace originally "
+            "named shared-gw in gateway-system in its "
+            "parentRefs with group and kind left unset, so "
+            "they took their defaults - group "
+            "gateway.networking.k8s.io and kind Gateway - "
+            "and checkout attached and worked. A platform "
+            "template standardisation then makes every "
+            "parentRef fully explicit and fills the group "
+            "field from the Ingress manifests checkout "
+            "migrated from, setting networking.k8s.io, on "
+            "the assumption that the Gateway lives in the "
+            "same API group as the Ingress it replaced. It "
+            "does not: a parentRef group and kind together "
+            "name the type of the parent resource, and there "
+            "is no Gateway kind in networking.k8s.io, so the "
+            "reference resolves to a type that does not "
+            "exist however correct the name shared-gw, the "
+            "namespace gateway-system, the sectionName "
+            "https and the port 443 all are. Apply and "
+            "GitOps report success because networking.k8s.io "
+            "is a real API group and a familiar one, the "
+            "Gateway stays Programmed=True and TLS still "
+            "terminates on 443, but checkout's HTTPRoute "
+            "flips to Accepted=False with reason "
+            "NoMatchingParent, the https listener's "
+            "AttachedRoutes drops to zero, and every shopper "
+            "following the cart, email and ad links to "
+            "https://shop.example.com/checkout gets a 404 "
+            "the Gateway generates itself because no "
+            "checkout route is attached to answer. Catalog "
+            "keeps loading because its parentRef group was "
+            "left unset and still defaults to "
+            "gateway.networking.k8s.io, which proves DNS, "
+            "TLS, the GatewayClass and the controller are "
+            "all working and is exactly why the template "
+            "canary looked safe. Everything downstream "
+            "looks healthy in isolation: checkout-v1's pods "
+            "are Ready, its Service has endpoints, /healthz "
+            "answers in milliseconds, the route's "
+            "backendRef still reports ResolvedRefs=True, a "
+            "direct in-cluster request to checkout-v1 "
+            "succeeds by bypassing the Gateway entirely, "
+            "and checkout-v1 logs no error for the lost "
+            "shoppers because no request ever reaches it. "
+            "This is not "
+            "kubernetes-gateway-api-httproute-parentrefs, "
+            "where the parentRef namespace was stripped and "
+            "shared-gw resolved in the route's own "
+            "namespace; here the namespace is gateway-system "
+            "and only the group names a type that does not "
+            "exist. It is not "
+            "kubernetes-gateway-api-httproute-parentrefs-"
+            "port, where the parentRef port was filled in "
+            "as 8080 and matched no listener; here the port "
+            "is 443 and the group is what misses. And it is "
+            "not kubernetes-gateway-api-httproute-"
+            "backendref-namespace, where the route attached "
+            "and its backendRef named the wrong namespace, "
+            "answering 500 with ResolvedRefs=False; here "
+            "attachment itself fails and the Gateway answers "
+            "404. The team must not try to create a Gateway "
+            "in networking.k8s.io, rename shared-gw, or drop "
+            "the namespace, sectionName or port in the hope "
+            "of widening the match; instead set the "
+            "parentRef group to gateway.networking.k8s.io "
+            "(or drop group and kind and let them default), "
+            "contract-check in CI that every parentRef "
+            "group and kind pair names a real parent type, "
+            "and alert on any route reporting "
+            "Accepted=False NoMatchingParent or a listener's "
+            "AttachedRoutes dropping to zero, with "
+            "synthetics that request "
+            "shop.example.com/checkout through the Gateway "
+            "exactly as the cart and email links do rather "
+            "than curling the Service. The primary acks in "
+            "3m, on time against the standard policy's 5m "
+            "window, then corrects the parentRef group "
+            "while the impact grows from the template "
+            "applying cleanly behind a green GitOps "
+            "dashboard, to the HTTPRoute detaching and "
+            "AttachedRoutes falling to zero, to checkout "
+            "answering 404 to every real link while "
+            "catalog, pods, /healthz and direct-to-Service "
+            "requests report healthy. The fix is only real "
+            "once a probe in every region proves both "
+            "halves - https shop.example.com/checkout "
+            "reaches checkout-v1 with the HTTPRoute "
+            "Accepted=True on the https listener and "
+            "catalog still loads, while a probe route whose "
+            "parentRef still carries group "
+            "networking.k8s.io still reports "
+            "NoMatchingParent and a direct request to "
+            "checkout-v1 still succeeds."
+            ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=18,
+        resolve_delay_min=6,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout reaches
+        # checkout-v1 with the HTTPRoute Accepted on the https
+        # listener while a probe route still carrying group
+        # networking.k8s.io is still NoMatchingParent - 5m in
+        # us-east, 8m in us-west and 11m in eu-west, where the
+        # most Gateway listeners and route parentRefs must be
+        # sampled. The total is 24m, 15m more than the 9m
+        # default.
+        verify_delay_min_by_region={
+            "us-east": 5, "us-west": 8, "eu-west": 11,
+        },
+        hints=(
+                (
+                    "If checkout answers 404 at a Programmed "
+                    "Gateway while TLS completes, catalog loads "
+                    "and direct requests to checkout-v1 "
+                    "succeed, read the route's parent status "
+                    "before the backend: Accepted=False "
+                    "NoMatchingParent with AttachedRoutes at "
+                    "zero means the parentRef itself matched "
+                    "no parent."
+                ),
+                (
+                    "Check the parentRef group and kind as a "
+                    "pair - they name the parent type, and "
+                    "there is no Gateway kind in "
+                    "networking.k8s.io, the old Ingress group; "
+                    "the Gateway type lives in "
+                    "gateway.networking.k8s.io, which is also "
+                    "the default when group is left unset."
+                ),
+                (
+                    "Prove both halves per region - "
+                    "shop.example.com/checkout reaches "
+                    "checkout-v1 with the HTTPRoute "
+                    "Accepted=True on the https listener while "
+                    "a probe route still carrying group "
+                    "networking.k8s.io still reports "
+                    "NoMatchingParent; eu-west is slowest."
+                ),
+        ),
+        impact_stages=(
+                (
+                    "A template standardisation fills "
+                    "checkout's HTTPRoute parentRef group in "
+                    "from the old Ingress manifests, setting "
+                    "networking.k8s.io, and applies cleanly "
+                    "behind a green GitOps dashboard, as if "
+                    "the Gateway lived in the same API group "
+                    "as the Ingress it replaced"
+                ),
+                (
+                    "Because a parentRef group and kind name "
+                    "the parent type and no Gateway kind "
+                    "exists in networking.k8s.io, checkout's "
+                    "HTTPRoute flips to Accepted=False "
+                    "NoMatchingParent, the https listener's "
+                    "AttachedRoutes drops to zero, and the "
+                    "Programmed Gateway starts answering 404 "
+                    "itself while catalog keeps serving"
+                ),
+                (
+                    "Checkout answers 404 to every cart, "
+                    "email and ad link while catalog loads "
+                    "normally, TLS terminates, checkout-v1's "
+                    "pods are Ready, /healthz and direct "
+                    "in-cluster requests succeed exactly as "
+                    "intended"
+                ),
+        ),
+    ),
 }
 
 

@@ -34271,6 +34271,142 @@ class TestKubernetesGatewayApiHttpRouteParentRefsPortScenario(
         self.assertIn("85/100", out)
 
 
+class TestHttprouteParentrefsGroupScenario(unittest.TestCase):
+    """kubernetes-gateway-api-httproute-parentrefs-group: the
+    parentRef group is filled in as networking.k8s.io from
+    the old Ingress manifests, but group and kind together
+    name the parent type and no Gateway kind exists in
+    that group, so the checkout HTTPRoute detaches with
+    NoMatchingParent and every shopper answers 404 at a
+    Programmed Gateway.
+
+    Distinct from kubernetes-gateway-api-httproute-parentrefs
+    (the namespace was stripped and shared-gw resolved in
+    the route's own namespace; here the namespace is right
+    and only the group names a type that does not exist),
+    from kubernetes-gateway-api-httproute-parentrefs-port
+    (the port was filled in as 8080 and matched no
+    listener; here the port is 443) and from
+    kubernetes-gateway-api-httproute-backendref-namespace
+    (the route attached and the backendRef namespace was
+    wrong, answering 500; here attachment itself fails
+    with 404).
+
+    The primary acks on time in 3m, mitigates in 18m
+    and scores 97, burning 48.6% of the monthly error
+    budget. Per-region verification costs 24m (5/8/11),
+    so mitigation lands at 45m, the score drops to 85
+    and the burn reaches 104.2%.
+    """
+
+    NAME = "kubernetes-gateway-api-httproute-parentrefs-group"
+
+    def test_httproute_parentrefs_group_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (3,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 5, "us-west": 8,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 24)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+        # The parentRef group/kind rule at the heart of the
+        # incident: group and kind together name the parent
+        # type; unset, they default to
+        # gateway.networking.k8s.io and Gateway, and a
+        # Gateway parent only resolves under that pair.
+        def resolves(group, kind="Gateway"):
+            if group is None:
+                group = "gateway.networking.k8s.io"
+            return (group, kind) == (
+                "gateway.networking.k8s.io", "Gateway")
+
+        # Before the template change the group was unset and
+        # checkout attached to shared-gw.
+        self.assertTrue(resolves(None))
+        # Catalog's group stayed unset, so it keeps loading.
+        self.assertTrue(resolves(None))
+        # After filling checkout's group in from the old
+        # Ingress manifests, networking.k8s.io has no
+        # Gateway kind, however real a group it is.
+        self.assertFalse(resolves("networking.k8s.io"))
+        # The fix names the Gateway API group explicitly.
+        self.assertTrue(resolves("gateway.networking.k8s.io"))
+
+    def test_unverified_scores_97(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 3)
+        self.assertEqual(score.time_to_mitigate_min, 21)
+        self.assertEqual(score.time_to_resolve_min, 27)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.verify_delay_min, 0)
+        self.assertEqual(score.points, 97)
+        self.assertEqual(score.downtime_min, 21)
+        self.assertEqual(score.error_budget_burn_pct, 48.6)
+
+    def test_verified_per_region_scores_85(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 24)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(8, "us-east"), (16, "us-west"),
+             (27, "eu-west")])
+        self.assertEqual(score.time_to_mitigate_min, 45)
+        self.assertEqual(score.time_to_resolve_min, 51)
+        self.assertEqual(score.points, 85)
+        self.assertEqual(score.error_budget_burn_pct, 104.2)
+
+    def test_default_cost_run_scores_93(self):
+        default = replace(
+            get(self.NAME), verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(result.score.time_to_mitigate_min, 30)
+        self.assertEqual(result.score.points, 93)
+        self.assertEqual(result.score.error_budget_burn_pct, 69.4)
+
+    def test_template_round_trips_parentrefs_group(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [3])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 5, "us-west": 8,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump({"scenarios": {self.NAME: data}}, handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_cli_runs_parentrefs_group(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("97/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     24m "
+            "(us-east 5m, us-west 8m, eu-west 11m)", out)
+        self.assertIn("85/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -35492,7 +35628,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.191.0", text)
+        self.assertIn("Generated by incident-lab 0.192.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -35695,7 +35831,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.191.0")
+                         "incident-lab 0.192.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -36356,7 +36492,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.191.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.192.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
