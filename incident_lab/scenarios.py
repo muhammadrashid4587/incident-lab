@@ -17326,6 +17326,201 @@ SCENARIOS = {
                 ),
         ),
     ),
+    "kubernetes-gateway-api-httproute-parentrefs-name": Scenario(
+        name="kubernetes-gateway-api-httproute-parentrefs-name",
+        service="checkout-gateway",
+        title=(
+            "Checkout's HTTPRoute parentRef name is rewritten "
+            "from shared-gw to checkout-gateway by a template "
+            "that names every parent after the owning service, "
+            "but no Gateway of that name exists in "
+            "gateway-system, so the route detaches with "
+            "NoMatchingParent and every shopper answers 404 "
+            "at a Programmed Gateway while catalog, pods and "
+            "direct requests stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared "
+            "Kubernetes Gateway API Gateway shared-gw in "
+            "gateway-system, whose https listener serves "
+            "shop.example.com on port 443 for every storefront "
+            "route. Checkout's HTTPRoute in the checkout "
+            "namespace originally named that Gateway in its "
+            "parentRefs exactly - group "
+            "gateway.networking.k8s.io, kind Gateway, name "
+            "shared-gw, namespace gateway-system, sectionName "
+            "https - and checkout attached and worked. A "
+            "platform template standardisation then makes "
+            "every parentRef name derivable from the owning "
+            "service, on the assumption that each service "
+            "fronts through a Gateway named after itself, and "
+            "rewrites checkout's parentRef name to "
+            "checkout-gateway. There is no such Gateway: "
+            "shared-gw is shared precisely because no team "
+            "owns a dedicated Gateway, and a parentRef name "
+            "is not a label or a hint - together with the "
+            "group, kind and namespace it identifies one "
+            "specific Gateway object, and no object named "
+            "checkout-gateway exists in gateway-system, "
+            "however correct the group, kind, namespace, "
+            "sectionName https and port 443 all are. Apply "
+            "and GitOps report success because "
+            "checkout-gateway is a perfectly valid name and "
+            "nothing validates that a parentRef resolves at "
+            "apply time, the Gateway stays Programmed=True "
+            "and TLS still terminates on 443, but checkout's "
+            "HTTPRoute flips to Accepted=False with reason "
+            "NoMatchingParent, the https listener's "
+            "AttachedRoutes drops, and every shopper "
+            "following the cart, email and ad links to "
+            "https://shop.example.com/checkout gets a 404 "
+            "the Gateway generates itself because no "
+            "checkout route is attached to answer. Catalog "
+            "keeps loading because its parentRef was already "
+            "fully explicit and the template left an explicit "
+            "name alone, so it still names shared-gw, which "
+            "proves DNS, TLS, the Gateway and the controller "
+            "are all working and is exactly why the template "
+            "canary looked safe. Everything downstream looks "
+            "healthy in isolation: checkout-v1's pods are "
+            "Ready, its Service has endpoints, /healthz "
+            "answers in milliseconds, the route's backendRef "
+            "still reports ResolvedRefs=True, a direct "
+            "in-cluster request to checkout-v1 succeeds by "
+            "bypassing the Gateway entirely, and checkout-v1 "
+            "logs no error for the lost shoppers because no "
+            "request ever reaches it. This is not "
+            "kubernetes-gateway-api-httproute-parentrefs, "
+            "where the name shared-gw was right and the "
+            "namespace was stripped, so the reference "
+            "resolved in the checkout namespace; here the "
+            "namespace gateway-system is spelled out and "
+            "only the name points at a Gateway that does not "
+            "exist. It is not "
+            "kubernetes-gateway-api-httproute-parentrefs-kind, "
+            "where the kind was filled in as GatewayClass "
+            "and named the template instead of the Gateway; "
+            "here the kind is Gateway and the name is what "
+            "misses. And it is not "
+            "kubernetes-gateway-api-httproute-parentrefs-port, "
+            "where the parentRef port was filled in as 8080 "
+            "and matched no listener on the right Gateway; "
+            "here no Gateway is matched at all, so no "
+            "listener is ever considered. The team must not "
+            "create a Gateway named checkout-gateway in "
+            "gateway-system to make the reference resolve - "
+            "that provisions a second load balancer and "
+            "address nobody points DNS at - rename shared-gw "
+            "to checkout-gateway, which detaches catalog and "
+            "every other attached route, or drop the "
+            "namespace, sectionName or port in the hope of "
+            "widening the match; instead restore the "
+            "parentRef name to shared-gw, contract-check in "
+            "CI that every parentRef name resolves to a "
+            "Gateway that actually exists in the stated "
+            "namespace and that no template derives it from "
+            "the owning service, and alert on any route "
+            "reporting Accepted=False NoMatchingParent or a "
+            "listener's AttachedRoutes dropping after a "
+            "template change, with synthetics that request "
+            "shop.example.com/checkout through the Gateway "
+            "exactly as the cart and email links do rather "
+            "than curling the Service. The primary acks in "
+            "3m, on time against the standard policy's 5m "
+            "window, then restores the parentRef name while "
+            "the impact grows from the template applying "
+            "cleanly behind a green GitOps dashboard, to the "
+            "HTTPRoute detaching and AttachedRoutes "
+            "dropping, to checkout answering 404 to every "
+            "real link while catalog, pods, /healthz and "
+            "direct-to-Service requests report healthy. The "
+            "fix is only real once a probe in every region "
+            "proves both halves - https "
+            "shop.example.com/checkout reaches checkout-v1 "
+            "with the HTTPRoute Accepted=True on the https "
+            "listener and catalog still loads, while a probe "
+            "route whose parentRef still names "
+            "checkout-gateway still reports NoMatchingParent, "
+            "no Gateway named checkout-gateway has appeared "
+            "in gateway-system and a direct request to "
+            "checkout-v1 still succeeds."
+        ),
+        ack_delay_min=(3,),
+        mitigate_delay_min=20,
+        resolve_delay_min=5,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - checkout reaches
+        # checkout-v1 with the HTTPRoute Accepted on the https
+        # listener while a probe route still naming
+        # checkout-gateway is still NoMatchingParent and no
+        # such Gateway exists - 4m in us-east, 7m in us-west
+        # and 11m in eu-west, where the most Gateway
+        # listeners and route parentRefs must be sampled.
+        # The total is 22m, 13m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 7, "eu-west": 11,
+        },
+        hints=(
+            (
+                "If checkout answers 404 at a Programmed "
+                "Gateway while TLS completes, catalog loads "
+                "and direct requests to checkout-v1 succeed, "
+                "read the route's parent status before the "
+                "backend: Accepted=False NoMatchingParent "
+                "with AttachedRoutes dropping means the "
+                "parentRef itself matched no parent."
+            ),
+            (
+                "Read the parentRef name as an object "
+                "reference, not a label: name, namespace, "
+                "group and kind together identify one "
+                "Gateway, and checkout-gateway is the owning "
+                "service's name, not a Gateway in "
+                "gateway-system - the shared Gateway is "
+                "shared-gw, which is also what catalog still "
+                "names."
+            ),
+            (
+                "Prove both halves per region - "
+                "shop.example.com/checkout reaches "
+                "checkout-v1 with the HTTPRoute Accepted=True "
+                "on the https listener while a probe route "
+                "still naming checkout-gateway still reports "
+                "NoMatchingParent and no such Gateway "
+                "exists; eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A template standardisation rewrites "
+                "checkout's HTTPRoute parentRef name from "
+                "shared-gw to checkout-gateway, naming the "
+                "parent after the owning service, and "
+                "applies cleanly behind a green GitOps "
+                "dashboard"
+            ),
+            (
+                "Because a parentRef name identifies one "
+                "specific Gateway object and none named "
+                "checkout-gateway exists in gateway-system, "
+                "checkout's HTTPRoute flips to "
+                "Accepted=False NoMatchingParent, the https "
+                "listener's AttachedRoutes drops, and the "
+                "Programmed Gateway starts answering 404 "
+                "itself while catalog keeps serving"
+            ),
+            (
+                "Checkout answers 404 to every cart, email "
+                "and ad link while catalog loads normally, "
+                "TLS terminates, checkout-v1's pods are "
+                "Ready, /healthz and direct in-cluster "
+                "requests succeed exactly as intended"
+            ),
+        ),
+    ),
 }
 
 
