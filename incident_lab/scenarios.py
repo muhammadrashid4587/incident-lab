@@ -17521,6 +17521,169 @@ SCENARIOS = {
             ),
         ),
     ),
+    "kubernetes-gateway-api-gateway-listeners-port": Scenario(
+        name="kubernetes-gateway-api-gateway-listeners-port",
+        service="checkout-gateway",
+        title=(
+            "Checkout's https listener port is renumbered from 443 to "
+            "8443 by a template standardising on unprivileged ports, "
+            "but shoppers' https links carry no port and connect to "
+            "443, where no listener for shop.example.com answers, "
+            "while the route stays Accepted, explicit :8443 requests "
+            "work and catalog, pods and direct requests stay healthy"
+        ),
+        severity="critical",
+        description=(
+            "Checkout reaches shoppers through the shared Kubernetes "
+            "Gateway API Gateway shared-gw in gateway-system, whose "
+            "https listener serves shop.example.com on port 443 with "
+            "protocol HTTPS, and checkout's HTTPRoute in the checkout "
+            "namespace attaches through a parentRef naming shared-gw "
+            "and sectionName https, carrying no port of its own. A "
+            "platform template standardisation then renumbers every "
+            "HTTPS listener it renders to 8443, standardising on "
+            "unprivileged ports, on the assumption that a listener "
+            "port is an internal detail behind the Gateway's address "
+            "and the load balancer forwards the published 443 to "
+            "whatever the listener says. It does not: a listener's "
+            "port is the port the Gateway actually listens on, the "
+            "published address and load balancer still forward 443, "
+            "nothing forwards 443 to 8443 for shop.example.com, and an "
+            "https URL with no port in it means 443 - which is what "
+            "every cart, email and ad link to "
+            "https://shop.example.com/checkout carries. Apply and "
+            "GitOps report success because 8443 is a perfectly valid "
+            "port, the Gateway stays Programmed=True, the https "
+            "listener itself is Programmed with a valid certificate, "
+            "and checkout's HTTPRoute still reports Accepted=True with "
+            "AttachedRoutes unchanged, because sectionName https still "
+            "matches the listener and the parentRef carries no port "
+            "that could mismatch it. But a shopper connecting to "
+            "shop.example.com on 443 reaches a port where only "
+            "catalog's listener answers, for a different hostname, so "
+            "the connection is closed at the Gateway before any "
+            "HTTPRoute is consulted and no checkout request is ever "
+            "answered - while an explicit "
+            "https://shop.example.com:8443/checkout succeeds, which is "
+            "exactly why the smoke test that derives its URL from the "
+            "rendered manifest passes and the canary looked safe. "
+            "Catalog keeps loading because its listener port was "
+            "pinned explicitly to 443 in its values and the template "
+            "left a pinned port alone, which proves DNS, the Gateway "
+            "address and the controller are all working. Everything "
+            "downstream looks healthy in isolation: checkout-v1's pods "
+            "are Ready, its Service has endpoints, /healthz answers in "
+            "milliseconds, the route's backendRef still reports "
+            "ResolvedRefs=True, a direct in-cluster request to "
+            "checkout-v1 succeeds by bypassing the Gateway entirely, "
+            "and checkout-v1 logs no error for the lost shoppers "
+            "because no request ever reaches it. This is not "
+            "kubernetes-gateway-api-httproute-parentrefs-port, where "
+            "the parentRef port was filled in as 8080 and matched no "
+            "listener on a Gateway still listening on 443, so the "
+            "route detached with NoMatchingParent; here the parentRef "
+            "has no port, the route stays Accepted and the listener "
+            "itself moved off the published port. It is not "
+            "kubernetes-gateway-api-gateway-listeners-tls, where the "
+            "listener was never programmed for want of a readable "
+            "certificate and handshakes failed on 443; here the "
+            "certificate is fine and the listener is programmed and "
+            "serving - on 8443, where no shopper link points. And it "
+            "is not the gateway-listeners-allowedroutes scenarios, "
+            "where the listener refused the route's attachment and "
+            "answered 404; here attachment is intact and the traffic "
+            "never arrives. The team must not publish :8443 links or "
+            "add a redirect - a connection that never lands on a "
+            "listener cannot be redirected, and every existing cart, "
+            "email and bookmark still means 443 - or renumber "
+            "catalog's listener to match; instead restore the https "
+            "listener port to 443, contract-check in CI that every "
+            "listener port equals the published load-balancer port and "
+            "the implicit port of its scheme for its hostname and that "
+            "no template renumbers it, and alert on any listener port "
+            "change after a template rollout, with synthetics that "
+            "request shop.example.com/checkout on the implicit port "
+            "exactly as the cart and email links do rather than "
+            "deriving an explicit port from the manifest. The primary "
+            "acks in 4m, on time against the standard policy's 5m "
+            "window, then restores the listener port while the impact "
+            "grows from the template applying cleanly behind a green "
+            "GitOps dashboard, to the https listener serving only on "
+            "8443 while the route stays Accepted, to checkout "
+            "unreachable on every real link while catalog, explicit "
+            ":8443 requests, pods, /healthz and direct-to-Service "
+            "requests report healthy. The fix is only real once a "
+            "probe in every region proves both halves - implicit-port "
+            "https shop.example.com/checkout reaches checkout-v1 with "
+            "the https listener back on 443 and catalog still loads, "
+            "while the listener list shows no https listener left on "
+            "8443 and a direct request to checkout-v1 still succeeds."
+        ),
+        ack_delay_min=(4,),
+        mitigate_delay_min=20,
+        resolve_delay_min=5,
+        slo_percent=99.9,
+        regions=("us-east", "us-west", "eu-west"),
+        # Verifying the fix is not the same price everywhere:
+        # a probe has to show both halves - implicit-port
+        # checkout reaches checkout-v1 with the https listener
+        # back on 443 and catalog still loads, while no https
+        # listener remains on 8443 - 4m in us-east, 8m in
+        # us-west and 11m in eu-west, where the most Gateway
+        # listeners and published ports must be sampled.
+        # The total is 23m, 14m more than the 9m default.
+        verify_delay_min_by_region={
+            "us-east": 4, "us-west": 8, "eu-west": 11,
+        },
+        hints=(
+            (
+                "If checkout is unreachable on its real links while "
+                "the Gateway is Programmed, the route Accepted and "
+                "AttachedRoutes unchanged, check which port the https "
+                "listener actually listens on before the backend: a "
+                "listener renumbered to 8443 serves nobody whose https "
+                "URL carries no port, because no port means 443."
+            ),
+            (
+                "Read the listener port as the published port, not an "
+                "internal detail: nothing forwards 443 to 8443 for "
+                "shop.example.com, and an explicit :8443 request "
+                "succeeding while implicit-port links fail is the "
+                "signature - catalog still loading on its pinned 443 "
+                "proves the address and controller work."
+            ),
+            (
+                "Prove both halves per region - implicit-port "
+                "shop.example.com/checkout reaches checkout-v1 with "
+                "the https listener back on 443 and catalog still "
+                "loads, while no https listener remains on 8443; "
+                "eu-west is slowest."
+            ),
+        ),
+        impact_stages=(
+            (
+                "A template standardisation renumbers checkout's https "
+                "listener port from 443 to 8443, standardising on "
+                "unprivileged ports, and applies cleanly behind a "
+                "green GitOps dashboard"
+            ),
+            (
+                "Because a listener port is the port the Gateway "
+                "actually listens on and nothing forwards the "
+                "published 443 to 8443, the https listener serves only "
+                "explicit :8443 requests while checkout's HTTPRoute "
+                "stays Accepted and catalog keeps serving on its "
+                "pinned 443"
+            ),
+            (
+                "Checkout is unreachable on every cart, email and ad "
+                "link, which all mean implicit port 443, while catalog "
+                "loads normally, explicit :8443 requests succeed, "
+                "checkout-v1's pods are Ready, /healthz and direct "
+                "in-cluster requests succeed exactly as intended"
+            ),
+        ),
+    ),
 }
 
 

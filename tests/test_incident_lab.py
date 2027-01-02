@@ -34678,6 +34678,151 @@ class TestHttprouteParentrefsNameScenario(unittest.TestCase):
         self.assertIn("85/100", out)
 
 
+
+class TestGatewayListenersPortScenario(unittest.TestCase):
+    """kubernetes-gateway-api-gateway-listeners-port: the
+    https listener port is renumbered from 443 to 8443 by
+    a template standardising on unprivileged ports, but a
+    listener port is the port the Gateway actually listens
+    on and shoppers' https links carry no port, so they
+    connect to 443 where no listener for shop.example.com
+    answers, while the route stays Accepted and explicit
+    :8443 requests succeed.
+
+    Distinct from
+    kubernetes-gateway-api-httproute-parentrefs-port (the
+    parentRef port matched no listener and the route
+    detached; here the parentRef has no port and the
+    listener itself moved), from
+    kubernetes-gateway-api-gateway-listeners-tls (the
+    listener was never programmed; here it is programmed
+    and serving on 8443) and from the
+    gateway-listeners-allowedroutes scenarios (attachment
+    was refused with a 404; here attachment is intact and
+    the traffic never arrives).
+
+    The primary acks on time in 4m, mitigates in 20m
+    and scores 96, burning 55.6% of the monthly error
+    budget. Per-region verification costs 23m (4/8/11),
+    so mitigation lands at 47m, the score drops to 84
+    and the burn reaches 108.8%.
+    """
+
+    NAME = "kubernetes-gateway-api-gateway-listeners-port"
+
+    def test_gateway_listeners_port_scenario(self):
+        scenario = get(self.NAME)
+        self.assertEqual(scenario.severity, "critical")
+        self.assertEqual(scenario.service, "checkout-gateway")
+        self.assertEqual(scenario.ack_delay_min, (4,))
+        self.assertEqual(scenario.slo_percent, 99.9)
+        self.assertEqual(scenario.regions,
+                         ("us-east", "us-west", "eu-west"))
+        self.assertEqual(scenario.verify_delay_min_by_region,
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 11})
+        self.assertEqual(scenario.verify_delay_min_total(), 23)
+        self.assertEqual(len(scenario.impact_stages), 3)
+        self.assertEqual(len(scenario.hints), 3)
+        # The listener port rule at the heart of the
+        # incident: a listener answers only on its own
+        # port for its hostname, and an https URL with no
+        # port means 443, whatever the manifest says.
+        listeners = {("shop.example.com", 443),
+                     ("catalog.example.com", 443)}
+
+        def answers(hostname, port=443):
+            return (hostname, port) in listeners
+
+        # Before the template change checkout answered on
+        # the implicit https port.
+        self.assertTrue(answers("shop.example.com"))
+        # Catalog's pinned 443 was left alone, so it keeps
+        # loading through the same Gateway address.
+        self.assertTrue(answers("catalog.example.com"))
+        # After the renumber, implicit-port links fail
+        # while explicit :8443 succeeds - the smoke-test
+        # trap.
+        listeners = {("shop.example.com", 8443),
+                     ("catalog.example.com", 443)}
+        self.assertFalse(answers("shop.example.com"))
+        self.assertTrue(answers("shop.example.com", 8443))
+        self.assertTrue(answers("catalog.example.com"))
+        # The fix restores the published port.
+        listeners = {("shop.example.com", 443),
+                     ("catalog.example.com", 443)}
+        self.assertTrue(answers("shop.example.com"))
+        self.assertFalse(answers("shop.example.com", 8443))
+
+    def test_unverified_scores_96(self):
+        result = simulate(get(self.NAME), DEFAULT_POLICY)
+        score = result.score
+        self.assertEqual(score.time_to_ack_min, 4)
+        self.assertEqual(score.time_to_mitigate_min, 24)
+        self.assertEqual(score.time_to_resolve_min, 29)
+        self.assertTrue(score.resolved)
+        self.assertEqual(score.escalations, 0)
+        self.assertEqual(score.verify_delay_min, 0)
+        self.assertEqual(score.points, 96)
+        self.assertEqual(score.downtime_min, 24)
+        self.assertEqual(score.error_budget_burn_pct, 55.6)
+
+    def test_verified_per_region_scores_84(self):
+        result = simulate(
+            get(self.NAME), DEFAULT_POLICY,
+            purge_verification="per-region")
+        score = result.score
+        self.assertEqual(score.verify_delay_min, 23)
+        self.assertEqual(
+            [(event.t_min, event.actor) for event in
+             result.timeline.events if event.kind == "verified"],
+            [(8, "us-east"), (16, "us-west"),
+             (27, "eu-west")])
+        self.assertEqual(score.time_to_mitigate_min, 47)
+        self.assertEqual(score.time_to_resolve_min, 52)
+        self.assertEqual(score.points, 84)
+        self.assertEqual(score.error_budget_burn_pct, 108.8)
+
+    def test_default_cost_run_scores_91(self):
+        default = replace(
+            get(self.NAME), verify_delay_min_by_region={})
+        result = simulate(default, DEFAULT_POLICY,
+                          purge_verification="per-region")
+        self.assertEqual(result.score.verify_delay_min, 9)
+        self.assertEqual(result.score.time_to_mitigate_min, 33)
+        self.assertEqual(result.score.points, 91)
+        self.assertEqual(result.score.error_budget_burn_pct, 76.4)
+
+    def test_template_round_trips_listeners_port(self):
+        data = scenario_to_dict(get(self.NAME))
+        self.assertEqual(data["ack_delay_min"], [4])
+        self.assertEqual(data["verify_delay_min_by_region"],
+                         {"us-east": 4, "us-west": 8,
+                          "eu-west": 11})
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8")
+        with handle:
+            json.dump({"scenarios": {self.NAME: data}}, handle)
+        loaded = load_scenario_file(handle.name)
+        self.assertEqual(loaded[self.NAME], get(self.NAME))
+
+    def test_cli_runs_listeners_port(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main(["run", self.NAME]), 0)
+        self.assertIn("96/100", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(main([
+                "run", self.NAME,
+                "--verify-purge", "per-region"]), 0)
+        out = buf.getvalue()
+        self.assertIn(
+            "verify delay:     23m "
+            "(us-east 4m, us-west 8m, eu-west 11m)", out)
+        self.assertIn("84/100", out)
+
+
 class TestReadmeScenariosTable(unittest.TestCase):
     """The README scenarios table is the library's index: every
     registered scenario must have a row, and each row's service,
@@ -35899,7 +36044,7 @@ class TestPdfPostmortem(unittest.TestCase):
         self.assertIn("3m", text)
         self.assertIn("Error budget", text)
         self.assertIn("53.2%", text)
-        self.assertIn("Generated by incident-lab 0.194.0", text)
+        self.assertIn("Generated by incident-lab 0.195.0", text)
         self.assertIn("Page 1 of 2", text)
 
     def test_pdf_lists_hints_used_with_cost(self):
@@ -36102,7 +36247,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(manifest["format"], "incident-lab-bundle")
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["generator"],
-                         "incident-lab 0.194.0")
+                         "incident-lab 0.195.0")
         self.assertEqual(manifest["incident"]["id"], "disk-full")
         self.assertEqual(manifest["score"]["points"], 96)
         self.assertEqual(manifest["score"]["grade"], "A")
@@ -36763,7 +36908,7 @@ class TestShiftBundle(unittest.TestCase):
         out = self._bundle_path()
         manifest = create_bundle(shift_path, out)
         self.assertEqual(manifest["format"], "incident-lab-bundle")
-        self.assertEqual(manifest["generator"], "incident-lab 0.194.0")
+        self.assertEqual(manifest["generator"], "incident-lab 0.195.0")
         self.assertEqual(manifest["shift"]["shift_points"], 81.5)
         self.assertEqual(manifest["shift"]["grade"], "B")
         self.assertEqual(manifest["shift"]["total_burn_pct"], 31.0)
